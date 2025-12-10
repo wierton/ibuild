@@ -1,0 +1,36 @@
+# Build artifacts
+build/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+# Compiled binaries
+*.o
+*.obj
+*.exe
+*.out
+*.a
+*.so
+*.dll
+*.dylib
+
+# Editor/OS files
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Other
+.vscode/
+.idea/
+# Ignore generated files from tests/debug
+*.dSYM/
+*.profraw
+*.gcda
+*.gcno
+*.gcov

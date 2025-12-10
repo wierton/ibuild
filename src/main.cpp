@@ -1,0 +1,534 @@
+// ibuild_trace: minimal strace-like tracer focused on file read/write tracking
+// Linux x86_64 only
+#include <sys/ptrace.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <sys/user.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <errno.h>
+#include <signal.h>
+#include <limits.h>
+#include <fcntl.h>
+
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <unordered_set>
+#include <map>
+#include <set>
+#include <iostream>
+#include <sstream>
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+
+// ---------- Simple JSON writer ----------
+namespace json {
+static std::string escape(const std::string &s) {
+	std::string out;
+	out.reserve(s.size() + 8);
+	for (unsigned char c : s) {
+		switch (c) {
+			case '\"': out += "\\\""; break;
+			case '\\': out += "\\\\"; break;
+			case '\b': out += "\\b"; break;
+			case '\f': out += "\\f"; break;
+			case '\n': out += "\\n"; break;
+			case '\r': out += "\\r"; break;
+			case '\t': out += "\\t"; break;
+			default:
+				if (c < 0x20) {
+					char buf[7];
+					snprintf(buf, sizeof(buf), "\\u%04x", c);
+					out += buf;
+				} else {
+					out.push_back(static_cast<char>(c));
+				}
+		}
+	}
+	return out;
+}
+
+static void write_string(std::ostream &os, const std::string &s) {
+	os << '\"' << escape(s) << '\"';
+}
+
+static void write_array(std::ostream &os, const std::vector<std::string> &arr) {
+	os << '[';
+	for (size_t i = 0; i < arr.size(); ++i) {
+		if (i) os << ',';
+		write_string(os, arr[i]);
+	}
+	os << ']';
+}
+
+static void write_array(std::ostream &os, const std::set<std::string> &arr) {
+	os << '[';
+	bool first = true;
+	for (const auto &s : arr) {
+		if (!first) os << ',';
+		first = false;
+		write_string(os, s);
+	}
+	os << ']';
+}
+} // namespace json
+
+// ---------- Helpers ----------
+static std::string readlink_path(const std::string &path) {
+	char buf[PATH_MAX];
+	ssize_t n = ::readlink(path.c_str(), buf, sizeof(buf) - 1);
+	if (n < 0) return {};
+	buf[n] = '\0';
+	return std::string(buf);
+}
+
+static std::string get_cwd_of(pid_t pid) {
+	std::string link = "/proc/" + std::to_string(pid) + "/cwd";
+	return readlink_path(link);
+}
+
+static std::string get_exe_of(pid_t pid) {
+	std::string link = "/proc/" + std::to_string(pid) + "/exe";
+	return readlink_path(link);
+}
+
+static bool path_looks_file(const std::string &p) {
+	// crude filter to avoid pipes/sockets
+	if (p.empty()) return false;
+	if (p.rfind("socket:", 0) == 0) return false;
+	if (p.rfind("pipe:", 0) == 0) return false;
+	if (p.rfind("anon_inode:", 0) == 0) return false;
+	if (p.rfind("memfd:", 0) == 0) return false;
+	// allow absolute paths and relative paths
+	return true;
+}
+
+static std::string strip_deleted_suffix(const std::string &p) {
+	const std::string suf = " (deleted)";
+	if (p.size() >= suf.size() && p.compare(p.size() - suf.size(), suf.size(), suf) == 0) {
+		return p.substr(0, p.size() - suf.size());
+	}
+	return p;
+}
+
+// Read a null-terminated string from tracee memory safely
+static std::string read_string_from_tracee(pid_t pid, unsigned long addr, size_t max_len = 1 << 16) {
+	std::string result;
+	result.reserve(64);
+	union {
+		long val;
+		unsigned char bytes[sizeof(long)];
+	} data;
+	for (size_t i = 0; i < max_len; i += sizeof(long)) {
+		errno = 0;
+		data.val = ptrace(PTRACE_PEEKDATA, pid, addr + i, nullptr);
+		if (data.val == -1 && errno != 0) {
+			break;
+		}
+		for (size_t j = 0; j < sizeof(long); ++j) {
+			unsigned char c = data.bytes[j];
+			if (c == 0) {
+				return result;
+			}
+			result.push_back(static_cast<char>(c));
+			if (result.size() >= max_len) return result;
+		}
+	}
+	return result;
+}
+
+// Read array of char* (like argv/envp) from tracee memory
+static std::vector<std::string> read_string_array_from_tracee(pid_t pid, unsigned long addr, size_t max_items = 4096) {
+	std::vector<std::string> out;
+	out.reserve(8);
+	for (size_t i = 0; i < max_items; ++i) {
+		errno = 0;
+		unsigned long ptr = static_cast<unsigned long>(ptrace(PTRACE_PEEKDATA, pid, addr + i * sizeof(unsigned long), nullptr));
+		if (ptr == static_cast<unsigned long>(-1) && errno != 0) {
+			break;
+		}
+		if (ptr == 0) break;
+		out.push_back(read_string_from_tracee(pid, ptr));
+	}
+	return out;
+}
+
+// ---------- Tracing structures ----------
+struct ProcessInfo {
+	pid_t pid = -1;
+	std::string exe; // resolved post-exec via /proc/pid/exe
+	std::vector<std::string> command; // argv at execve
+	std::vector<std::string> env; // envp at execve
+	std::string cwd; // captured early
+
+	std::unordered_map<int, std::string> fd_to_path;
+	std::set<std::string> read_files;
+	std::set<std::string> write_files;
+
+	// Temporary storage for open/openat pending path
+	std::string pending_open_path;
+};
+
+struct SysState {
+	bool in_syscall = false;
+	long syscall_nr = -1;
+};
+
+// x86_64 syscall argument accessors
+static unsigned long arg_reg_1(const user_regs_struct &r) { return r.rdi; }
+static unsigned long arg_reg_2(const user_regs_struct &r) { return r.rsi; }
+static unsigned long arg_reg_3(const user_regs_struct &r) { return r.rdx; }
+static unsigned long arg_reg_4(const user_regs_struct &r) { return r.r10; }
+static unsigned long arg_reg_5(const user_regs_struct &r) { return r.r8; }
+static unsigned long arg_reg_6(const user_regs_struct &r) { return r.r9; }
+
+// syscall numbers (x86_64)
+enum : long {
+	SYS_read = 0,
+	SYS_write = 1,
+	SYS_open = 2,
+	SYS_close = 3,
+	SYS_stat = 4,
+	SYS_fstat = 5,
+	SYS_lstat = 6,
+	SYS_pread64 = 17,
+	SYS_pwrite64 = 18,
+	SYS_readv = 19,
+	SYS_writev = 20,
+	SYS_dup = 32,
+	SYS_dup2 = 33,
+	SYS_execve = 59,
+	SYS_openat = 257,
+	SYS_preadv = 295,
+	SYS_pwritev = 296,
+	SYS_dup3 = 292,
+};
+
+static bool is_read_sys(long nr) {
+	return nr == SYS_read || nr == SYS_pread64 || nr == SYS_readv || nr == SYS_preadv;
+}
+static bool is_write_sys(long nr) {
+	return nr == SYS_write || nr == SYS_pwrite64 || nr == SYS_writev || nr == SYS_pwritev;
+}
+
+static std::string resolve_fd_path(pid_t pid, int fd) {
+	if (fd < 0) return {};
+	std::string link = "/proc/" + std::to_string(pid) + "/fd/" + std::to_string(fd);
+	std::string p = readlink_path(link);
+	if (p.empty()) return {};
+	return strip_deleted_suffix(p);
+}
+
+static void record_fd_rw(ProcessInfo &pi, int fd, bool is_write) {
+	std::string path;
+	auto it = pi.fd_to_path.find(fd);
+	if (it != pi.fd_to_path.end()) {
+		path = it->second;
+	} else {
+		path = resolve_fd_path(pi.pid, fd);
+		if (!path.empty()) {
+			pi.fd_to_path[fd] = path;
+		}
+	}
+	if (path.empty() || !path_looks_file(path)) return;
+	if (is_write) {
+		pi.write_files.insert(path);
+	} else {
+		pi.read_files.insert(path);
+	}
+}
+
+static void handle_open_entry(ProcessInfo &pi, long sys_nr, const user_regs_struct &regs) {
+	if (sys_nr == SYS_open) {
+		unsigned long filename = arg_reg_1(regs);
+		pi.pending_open_path = read_string_from_tracee(pi.pid, filename);
+	} else if (sys_nr == SYS_openat) {
+		unsigned long filename = arg_reg_2(regs);
+		pi.pending_open_path = read_string_from_tracee(pi.pid, filename);
+	} else {
+		pi.pending_open_path.clear();
+	}
+}
+
+static void handle_open_exit(ProcessInfo &pi, const user_regs_struct &regs) {
+	if (pi.pending_open_path.empty()) return;
+	long ret = static_cast<long>(regs.rax);
+	if (ret >= 0) {
+		int fd = static_cast<int>(ret);
+		std::string path = resolve_fd_path(pi.pid, fd);
+		if (path.empty()) path = pi.pending_open_path;
+		pi.fd_to_path[fd] = path;
+	}
+	pi.pending_open_path.clear();
+}
+
+static void handle_dup_exit(ProcessInfo &pi, long sys_nr, const user_regs_struct &regs) {
+	long ret = static_cast<long>(regs.rax);
+	if (ret < 0) return;
+	int newfd = static_cast<int>(ret);
+	int oldfd = -1;
+	if (sys_nr == SYS_dup) {
+		oldfd = -2; // unknown from exit only; need entry to know arg
+	} else if (sys_nr == SYS_dup2 || sys_nr == SYS_dup3) {
+		// On dup2/dup3, return newfd equals arg2, but we also need arg1
+		// Best effort: overwrite mapping if exists
+	}
+	// Try to resolve via /proc
+	std::string path = resolve_fd_path(pi.pid, newfd);
+	if (!path.empty()) {
+		pi.fd_to_path[newfd] = path;
+	}
+}
+
+static void handle_close_entry(ProcessInfo &pi, const user_regs_struct &regs) {
+	int fd = static_cast<int>(arg_reg_1(regs));
+	pi.fd_to_path.erase(fd);
+}
+
+static void capture_exec_info_on_entry(ProcessInfo &pi, const user_regs_struct &regs) {
+	unsigned long filename = arg_reg_1(regs);
+	unsigned long argv = arg_reg_2(regs);
+	unsigned long envp = arg_reg_3(regs);
+	pi.command = read_string_array_from_tracee(pi.pid, argv);
+	pi.env = read_string_array_from_tracee(pi.pid, envp);
+	// initial EXE from syscall path; will refine on EXEC event
+	pi.exe = read_string_from_tracee(pi.pid, filename);
+	if (pi.cwd.empty()) {
+		pi.cwd = get_cwd_of(pi.pid);
+	}
+}
+
+static void update_exe_on_exec_event(ProcessInfo &pi) {
+	std::string ex = get_exe_of(pi.pid);
+	if (!ex.empty()) pi.exe = ex;
+	if (pi.cwd.empty()) pi.cwd = get_cwd_of(pi.pid);
+}
+
+static void ensure_cwd(ProcessInfo &pi) {
+	if (pi.cwd.empty()) pi.cwd = get_cwd_of(pi.pid);
+}
+
+static void usage(const char *argv0) {
+	std::cerr << "Usage: " << argv0 << " [-o output.json] -- <command> [args...]\n";
+}
+
+int main(int argc, char **argv) {
+	if (argc < 2) {
+		usage(argv[0]);
+		return 1;
+	}
+
+	std::string out_path;
+	int idx = 1;
+	for (; idx < argc; ++idx) {
+		std::string a = argv[idx];
+		if (a == "--") { ++idx; break; }
+		if (a == "-o" || a == "--output") {
+			if (idx + 1 >= argc) { usage(argv[0]); return 1; }
+			out_path = argv[++idx];
+			continue;
+		}
+		// If first non-option, treat as start of command (no explicit --)
+		break;
+	}
+	if (idx >= argc) {
+		usage(argv[0]);
+		return 1;
+	}
+
+	std::vector<char*> cmd_argv;
+	for (int i = idx; i < argc; ++i) cmd_argv.push_back(argv[i]);
+	cmd_argv.push_back(nullptr);
+
+	pid_t child = fork();
+	if (child == -1) {
+		perror("fork");
+		return 1;
+	}
+	if (child == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) == -1) {
+			perror("PTRACE_TRACEME");
+			_exit(1);
+		}
+		kill(getpid(), SIGSTOP);
+		execvp(cmd_argv[0], cmd_argv.data());
+		perror("execvp");
+		_exit(1);
+	}
+
+	std::unordered_map<pid_t, ProcessInfo> processes;
+	std::unordered_map<pid_t, SysState> states;
+
+	int status = 0;
+	if (waitpid(child, &status, 0) == -1) {
+		perror("waitpid");
+		return 1;
+	}
+	if (!(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)) {
+		std::cerr << "Unexpected initial stop\n";
+	}
+
+	long options = 0;
+	options |= PTRACE_O_TRACESYSGOOD;
+	options |= PTRACE_O_TRACEFORK;
+	options |= PTRACE_O_TRACEVFORK;
+	options |= PTRACE_O_TRACECLONE;
+	options |= PTRACE_O_TRACEEXEC;
+	options |= PTRACE_O_EXITKILL;
+	if (ptrace(PTRACE_SETOPTIONS, child, nullptr, options) == -1) {
+		perror("PTRACE_SETOPTIONS");
+	}
+
+	ProcessInfo &root = processes[child];
+	root.pid = child;
+	ensure_cwd(root);
+
+	if (ptrace(PTRACE_SYSCALL, child, nullptr, nullptr) == -1) {
+		perror("PTRACE_SYSCALL");
+		return 1;
+	}
+
+	std::set<pid_t> live;
+	live.insert(child);
+
+	while (!live.empty()) {
+		pid_t pid = waitpid(-1, &status, __WALL);
+		if (pid == -1) {
+			if (errno == EINTR) continue;
+			perror("waitpid(-1)");
+			break;
+		}
+
+		if (WIFEXITED(status) || WIFSIGNALED(status)) {
+			live.erase(pid);
+			processes.try_emplace(pid).first->second.pid = pid;
+			continue;
+		}
+
+		if (WIFSTOPPED(status)) {
+			int sig = WSTOPSIG(status);
+			if (sig == (SIGTRAP | 0x80)) {
+				// syscall-stop
+				user_regs_struct regs;
+				if (ptrace(PTRACE_GETREGS, pid, nullptr, &regs) == -1) {
+					// Could be gone
+				} else {
+					SysState &st = states[pid];
+					ProcessInfo &pi = processes[pid];
+					pi.pid = pid;
+					ensure_cwd(pi);
+					long nr = regs.orig_rax;
+					if (!st.in_syscall) {
+						// entry
+						st.in_syscall = true;
+						st.syscall_nr = nr;
+						if (nr == SYS_execve) {
+							capture_exec_info_on_entry(pi, regs);
+						} else if (nr == SYS_open || nr == SYS_openat) {
+							handle_open_entry(pi, nr, regs);
+						} else if (nr == SYS_close) {
+							handle_close_entry(pi, regs);
+						} else if (is_read_sys(nr)) {
+							int fd = static_cast<int>(arg_reg_1(regs));
+							record_fd_rw(pi, fd, false);
+						} else if (is_write_sys(nr)) {
+							int fd = static_cast<int>(arg_reg_1(regs));
+							record_fd_rw(pi, fd, true);
+						}
+					} else {
+						// exit
+						if (st.syscall_nr == SYS_open || st.syscall_nr == SYS_openat) {
+							handle_open_exit(pi, regs);
+						} else if (st.syscall_nr == SYS_dup || st.syscall_nr == SYS_dup2 || st.syscall_nr == SYS_dup3) {
+							handle_dup_exit(pi, st.syscall_nr, regs);
+						}
+						st.in_syscall = false;
+						st.syscall_nr = -1;
+					}
+				}
+				if (ptrace(PTRACE_SYSCALL, pid, nullptr, nullptr) == -1) {
+					perror("PTRACE_SYSCALL loop");
+				}
+				continue;
+			}
+
+			if (sig == SIGTRAP) {
+				// ptrace event
+				unsigned long event = (status >> 16) & 0xffff;
+				if (event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK || event == PTRACE_EVENT_CLONE) {
+					unsigned long newpid = 0;
+					if (ptrace(PTRACE_GETEVENTMSG, pid, nullptr, &newpid) == -1) {
+						perror("PTRACE_GETEVENTMSG");
+					} else {
+						live.insert(static_cast<pid_t>(newpid));
+						if (ptrace(PTRACE_SYSCALL, static_cast<pid_t>(newpid), nullptr, nullptr) == -1) {
+							// child might not be in a ptrace-stop yet; ignore
+						}
+						// Initialize info
+						ProcessInfo &pinfo = processes[static_cast<pid_t>(newpid)];
+						pinfo.pid = static_cast<pid_t>(newpid);
+						ensure_cwd(pinfo);
+					}
+				} else if (event == PTRACE_EVENT_EXEC) {
+					ProcessInfo &pi = processes[pid];
+					update_exe_on_exec_event(pi);
+				}
+				if (ptrace(PTRACE_SYSCALL, pid, nullptr, nullptr) == -1) {
+					perror("PTRACE_SYSCALL event");
+				}
+				continue;
+			}
+
+			// Deliver other signals as is
+			if (ptrace(PTRACE_SYSCALL, pid, nullptr, sig) == -1) {
+				perror("PTRACE_SYSCALL signal");
+			}
+		}
+	}
+
+	// Output JSON
+	std::ostringstream os;
+	os << "[\n";
+	bool first = true;
+	for (auto &kv : processes) {
+		const ProcessInfo &pi = kv.second;
+		if (!first) os << ",\n";
+		first = false;
+		os << "  {";
+		os << "\"EXE\":";
+		json::write_string(os, pi.exe);
+		os << ",\"command\":";
+		json::write_array(os, pi.command);
+		os << ",\"env\":";
+		json::write_array(os, pi.env);
+		os << ",\"CWD\":";
+		json::write_string(os, pi.cwd);
+		os << ",\"READ_FILES\":";
+		json::write_array(os, pi.read_files);
+		os << ",\"WRITE_FILES\":";
+		json::write_array(os, pi.write_files);
+		os << "}";
+	}
+	os << "\n]\n";
+
+	if (!out_path.empty()) {
+		int fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd == -1) {
+			perror("open output");
+			std::cout << os.str();
+			return 0;
+		}
+		std::string s = os.str();
+		ssize_t w = ::write(fd, s.data(), s.size());
+		(void)w;
+		::close(fd);
+	} else {
+		std::cout << os.str();
+	}
+
+	return 0;
+}
+
+
