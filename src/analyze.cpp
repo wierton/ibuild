@@ -188,6 +188,7 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 	    std::cout << "\n";
 
 		std::cout << "\t";
+		std::cout << "cd " << element.cwd << " && \\\n\t";
 		for (const std::string &arg : element.command) {
 			std::cout << " " << escape_if_needed(arg);
 		}
