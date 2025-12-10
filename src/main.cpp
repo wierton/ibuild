@@ -113,6 +113,16 @@ static std::string strip_deleted_suffix(const std::string &p) {
 	return p;
 }
 
+// Global options
+static bool g_include_environ = true; // toggled by --no-environ
+
+// Ignore noisy paths from READ_FILES/WRITE_FILES
+static bool should_ignore_path(const std::string &path) {
+	// Filter common device files; they are not real dependencies/outputs
+	if (path.rfind("/dev/", 0) == 0) return true; // /dev/stdin, /dev/stdout, /dev/null, /dev/pts/*, etc.
+	return false;
+}
+
 // Read a null-terminated string from tracee memory safely
 static std::string read_string_from_tracee(pid_t pid, unsigned long addr, size_t max_len = 1 << 16) {
 	std::string result;
@@ -233,6 +243,7 @@ static void record_fd_rw(ProcessInfo &pi, int fd, bool is_write) {
 		}
 	}
 	if (path.empty() || !path_looks_file(path)) return;
+	if (should_ignore_path(path)) return;
 	if (is_write) {
 		pi.write_files.insert(path);
 	} else {
@@ -292,7 +303,11 @@ static void capture_exec_info_on_entry(ProcessInfo &pi, const user_regs_struct &
 	unsigned long argv = arg_reg_2(regs);
 	unsigned long envp = arg_reg_3(regs);
 	pi.command = read_string_array_from_tracee(pi.pid, argv);
-	pi.env = read_string_array_from_tracee(pi.pid, envp);
+	if (g_include_environ) {
+		pi.env = read_string_array_from_tracee(pi.pid, envp);
+	} else {
+		pi.env.clear();
+	}
 	// initial EXE from syscall path; will refine on EXEC event
 	pi.exe = read_string_from_tracee(pi.pid, filename);
 	if (pi.cwd.empty()) {
@@ -311,7 +326,13 @@ static void ensure_cwd(ProcessInfo &pi) {
 }
 
 static void usage(const char *argv0) {
-	std::cerr << "Usage: " << argv0 << " [-o output.json] -- <command> [args...]\n";
+	std::cerr
+		<< "Usage: " << argv0 << " [options] -- <command> [args...]\n"
+		<< "\nOptions:\n"
+		<< "  -o, --output <path>   Write JSON to file instead of stdout\n"
+		<< "  -a, --append          Append JSON entries to existing array file\n"
+		<< "      --no-environ      Do not capture or output process environment\n"
+		<< "  -h, --help            Show this help and exit\n";
 }
 
 int main(int argc, char **argv) {
@@ -321,13 +342,26 @@ int main(int argc, char **argv) {
 	}
 
 	std::string out_path;
+	bool append_mode = false;
 	int idx = 1;
 	for (; idx < argc; ++idx) {
 		std::string a = argv[idx];
 		if (a == "--") { ++idx; break; }
+		if (a == "-h" || a == "--help") {
+			usage(argv[0]);
+			return 0;
+		}
 		if (a == "-o" || a == "--output") {
 			if (idx + 1 >= argc) { usage(argv[0]); return 1; }
 			out_path = argv[++idx];
+			continue;
+		}
+		if (a == "-a" || a == "--append") {
+			append_mode = true;
+			continue;
+		}
+		if (a == "--no-environ") {
+			g_include_environ = false;
 			continue;
 		}
 		// If first non-option, treat as start of command (no explicit --)
@@ -463,6 +497,10 @@ int main(int argc, char **argv) {
 						perror("PTRACE_GETEVENTMSG");
 					} else {
 						live.insert(static_cast<pid_t>(newpid));
+						// Ensure options are applied to the new tracee as well
+						// if (ptrace(PTRACE_SETOPTIONS, static_cast<pid_t>(newpid), nullptr, options) == -1) {
+						// 	perror("PTRACE_SETOPTIONS(child)");
+						// }
 						if (ptrace(PTRACE_SYSCALL, static_cast<pid_t>(newpid), nullptr, nullptr) == -1) {
 							// child might not be in a ptrace-stop yet; ignore
 						}
@@ -513,21 +551,126 @@ int main(int argc, char **argv) {
 	}
 	os << "\n]\n";
 
-	if (!out_path.empty()) {
+	if (out_path.empty()) {
+		std::cout << os.str();
+		return 0;
+	}
+
+	// Write or append to file
+	auto trim_ws = [](const std::string &s) -> std::string {
+		size_t b = 0, e = s.size();
+		while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+		while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+		return s.substr(b, e - b);
+	};
+
+	std::string array_str = os.str();
+	if (!append_mode) {
 		int fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
 		if (fd == -1) {
 			perror("open output");
-			std::cout << os.str();
+			std::cout << array_str;
 			return 0;
 		}
-		std::string s = os.str();
-		ssize_t w = ::write(fd, s.data(), s.size());
+		ssize_t w = ::write(fd, array_str.data(), array_str.size());
 		(void)w;
 		::close(fd);
-	} else {
-		std::cout << os.str();
+		return 0;
 	}
 
+	// Append mode: splice new array elements into existing JSON array file
+	int fd = ::open(out_path.c_str(), O_RDWR | O_CREAT, 0644);
+	if (fd == -1) {
+		perror("open output");
+		std::cout << array_str;
+		return 0;
+	}
+	// Read existing content
+	struct stat st{};
+	if (fstat(fd, &st) == -1) {
+		perror("fstat");
+		st.st_size = 0;
+	}
+	std::string existing;
+	if (st.st_size > 0) {
+		existing.resize(static_cast<size_t>(st.st_size));
+		ssize_t rd = ::pread(fd, existing.data(), existing.size(), 0);
+		if (rd < 0) {
+			perror("read existing");
+			existing.clear();
+		} else {
+			existing.resize(static_cast<size_t>(rd));
+		}
+	}
+
+	if (existing.empty() || trim_ws(existing).empty()) {
+		// Just write the new array
+		if (ftruncate(fd, 0) == -1) {
+			perror("ftruncate");
+		}
+		if (lseek(fd, 0, SEEK_SET) == -1) {
+			perror("lseek");
+		}
+		ssize_t w = ::write(fd, array_str.data(), array_str.size());
+		(void)w;
+		::close(fd);
+		return 0;
+	}
+
+	// Extract inner of new array
+	auto lbr = array_str.find('[');
+	auto rbr = array_str.rfind(']');
+	std::string new_inner;
+	if (lbr != std::string::npos && rbr != std::string::npos && rbr > lbr) {
+		new_inner = array_str.substr(lbr + 1, rbr - lbr - 1);
+	} else {
+		new_inner = trim_ws(array_str);
+	}
+	new_inner = trim_ws(new_inner);
+
+	// Splice into existing array: find first '[' and last ']'
+	auto first_l = existing.find('[');
+	auto last_r = existing.rfind(']');
+	if (first_l == std::string::npos || last_r == std::string::npos || last_r <= first_l) {
+		// Fallback: append as a separate array block
+		if (lseek(fd, 0, SEEK_END) == -1) {
+			perror("lseek end");
+		}
+		const char *sep = "\n";
+		(void)::write(fd, sep, std::strlen(sep));
+		(void)::write(fd, array_str.data(), array_str.size());
+		::close(fd);
+		return 0;
+	}
+
+	std::string head = existing.substr(0, last_r);
+	std::string tail = existing.substr(last_r); // includes the closing ']...' possibly newline
+
+	// Determine if existing array already has elements
+	std::string existing_inner = existing.substr(first_l + 1, last_r - first_l - 1);
+	bool existing_has_elems = !trim_ws(existing_inner).empty();
+
+	std::ostringstream merged;
+	merged << head;
+	if (existing_has_elems && !new_inner.empty()) {
+		merged << ",\n";
+	} else if (!existing_has_elems && !new_inner.empty()) {
+		merged << "\n";
+	}
+	if (!new_inner.empty()) {
+		merged << new_inner;
+	}
+	merged << "]\n";
+
+	std::string merged_str = merged.str();
+	if (ftruncate(fd, 0) == -1) {
+		perror("ftruncate write");
+	}
+	if (lseek(fd, 0, SEEK_SET) == -1) {
+		perror("lseek write");
+	}
+	(void)::write(fd, merged_str.data(), merged_str.size());
+	::close(fd);
 	return 0;
 }
 
