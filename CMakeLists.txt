@@ -6,11 +6,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 add_executable(ibuild_trace
-	src/main.cpp
+	src/trace.cpp
 )
 
 target_include_directories(ibuild_trace PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 target_compile_options(ibuild_trace PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
 
+add_executable(ibuild_analyze
+	src/analyze.cpp
+)
 
+target_compile_options(ibuild_analyze PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+target_include_directories(ibuild_analyze PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

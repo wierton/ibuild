@@ -120,6 +120,11 @@ static bool g_include_environ = true; // toggled by --no-environ
 static bool should_ignore_path(const std::string &path) {
 	// Filter common device files; they are not real dependencies/outputs
 	if (path.rfind("/dev/", 0) == 0) return true; // /dev/stdin, /dev/stdout, /dev/null, /dev/pts/*, etc.
+	// Skip directories
+	struct stat st{};
+	if (::stat(path.c_str(), &st) == 0) {
+		if (S_ISDIR(st.st_mode)) return true;
+	}
 	return false;
 }
 
@@ -537,9 +542,9 @@ int main(int argc, char **argv) {
 		os << "  {";
 		os << "\"EXE\":";
 		json::write_string(os, pi.exe);
-		os << ",\"command\":";
+		os << ",\"COMMAND\":";
 		json::write_array(os, pi.command);
-		os << ",\"env\":";
+		os << ",\"ENV\":";
 		json::write_array(os, pi.env);
 		os << ",\"CWD\":";
 		json::write_string(os, pi.cwd);
