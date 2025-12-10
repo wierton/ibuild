@@ -192,12 +192,12 @@ struct SysState {
 };
 
 // x86_64 syscall argument accessors
-static unsigned long arg_reg_1(const user_regs_struct &r) { return r.rdi; }
-static unsigned long arg_reg_2(const user_regs_struct &r) { return r.rsi; }
-static unsigned long arg_reg_3(const user_regs_struct &r) { return r.rdx; }
-static unsigned long arg_reg_4(const user_regs_struct &r) { return r.r10; }
-static unsigned long arg_reg_5(const user_regs_struct &r) { return r.r8; }
-static unsigned long arg_reg_6(const user_regs_struct &r) { return r.r9; }
+unsigned long arg_reg_1(const user_regs_struct &r) { return r.rdi; }
+unsigned long arg_reg_2(const user_regs_struct &r) { return r.rsi; }
+unsigned long arg_reg_3(const user_regs_struct &r) { return r.rdx; }
+unsigned long arg_reg_4(const user_regs_struct &r) { return r.r10; }
+unsigned long arg_reg_5(const user_regs_struct &r) { return r.r8; }
+unsigned long arg_reg_6(const user_regs_struct &r) { return r.r9; }
 
 // syscall numbers (x86_64)
 enum : long {
@@ -287,6 +287,7 @@ static void handle_dup_exit(ProcessInfo &pi, long sys_nr, const user_regs_struct
 	int oldfd = -1;
 	if (sys_nr == SYS_dup) {
 		oldfd = -2; // unknown from exit only; need entry to know arg
+		(void)oldfd;
 	} else if (sys_nr == SYS_dup2 || sys_nr == SYS_dup3) {
 		// On dup2/dup3, return newfd equals arg2, but we also need arg1
 		// Best effort: overwrite mapping if exists
@@ -442,7 +443,8 @@ int main(int argc, char **argv) {
 
 		if (WIFEXITED(status) || WIFSIGNALED(status)) {
 			live.erase(pid);
-			processes.try_emplace(pid).first->second.pid = pid;
+			// C++14-compatible insertion/access
+			processes[pid].pid = pid;
 			continue;
 		}
 
@@ -599,7 +601,8 @@ int main(int argc, char **argv) {
 	std::string existing;
 	if (st.st_size > 0) {
 		existing.resize(static_cast<size_t>(st.st_size));
-		ssize_t rd = ::pread(fd, existing.data(), existing.size(), 0);
+		// In C++14, std::string::data() is const; use &existing[0] for mutable buffer
+		ssize_t rd = ::pread(fd, &existing[0], existing.size(), 0);
 		if (rd < 0) {
 			perror("read existing");
 			existing.clear();
