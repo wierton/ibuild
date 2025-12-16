@@ -26,6 +26,7 @@ bool show_tops = false;
 bool show_summary = false;
 bool artifacts = false;
 bool emit_make = false;
+bool show_execs = false;
 std::string targets;
 std::string out_path;
 std::string trace_path;
@@ -36,8 +37,12 @@ struct TraceElement {
 	std::string cwd;
 	std::vector<std::string> command;
 	std::vector<std::string> environment;
+	std::vector<std::string> env_added;
+	std::vector<std::string> env_removed;
+	std::vector<std::string> env_changed;
 	std::vector<std::string> readfiles;
 	std::vector<std::string> writefiles;
+	unsigned long long exec_ts_ms = 0;
 };
 
 static std::vector<TraceElement> read_trace(const std::string &path) {
@@ -55,6 +60,19 @@ static std::vector<TraceElement> read_trace(const std::string &path) {
 		element.cwd = element_json["CWD"];
 		element.command = element_json["COMMAND"].get<std::vector<std::string>>();
 		element.environment = element_json["ENV"].get<std::vector<std::string>>();
+		// Optional fields for extended trace data
+		if (element_json.find("ENV_ADDED") != element_json.end()) {
+			element.env_added = element_json["ENV_ADDED"].get<std::vector<std::string>>();
+		}
+		if (element_json.find("ENV_REMOVED") != element_json.end()) {
+			element.env_removed = element_json["ENV_REMOVED"].get<std::vector<std::string>>();
+		}
+		if (element_json.find("ENV_CHANGED") != element_json.end()) {
+			element.env_changed = element_json["ENV_CHANGED"].get<std::vector<std::string>>();
+		}
+		if (element_json.find("EXEC_TS") != element_json.end()) {
+			element.exec_ts_ms = element_json["EXEC_TS"].get<unsigned long long>();
+		}
 		element.readfiles = element_json["READ_FILES"].get<std::vector<std::string>>();
 		element.writefiles = element_json["WRITE_FILES"].get<std::vector<std::string>>();
 		elements.push_back(element);
@@ -68,9 +86,98 @@ static bool isSystemPath(const std::string &path) {
 	    || strncmp(&path[0], "/lib", std::min<int>(path.size(), 4)) == 0;
 }
 
-static std::string escape_if_needed(const std::string &s) {
-	if (s.find_first_of(" \t\n\r\v\f") == std::string::npos) return s;
-	return "\"" + s + "\"";
+static std::string basename_of(const std::string &p) {
+	auto pos = p.find_last_of('/');
+	if (pos == std::string::npos) return p;
+	if (pos + 1 >= p.size()) return std::string();
+	return p.substr(pos + 1);
+}
+
+// Skip temporary I/O produced by CMake's compiler/ABI detection and try-compile phases
+static bool isCMakeProbePath(const std::string &path) {
+	const std::string base = basename_of(path);
+	// Common probe file basenames
+	if (base == "CMakeCCompilerId.c") return true;
+	if (base == "CMakeCXXCompilerId.cpp") return true;
+	if (base == "CMakeCXXCompilerABI.cpp") return true;
+	if (base == "feature_tests.c" || base == "feature_tests.cxx") return true;
+	if (base.rfind("CMakeDetermineCompilerABI", 0) == 0) return true;
+	if (base.rfind("CMakeTest", 0) == 0) return true; // e.g., CMakeTestCCompiler.c
+	if (base.find("CompilerId") != std::string::npos) return true; // e.g., a.out in CompilerId*
+
+	// Directory patterns inside CMake internals
+	if (path.find("/CMakeFiles/") != std::string::npos) {
+		if (path.find("/CompilerId") != std::string::npos) return true;
+		if (path.find("/CMakeScratch/") != std::string::npos) return true;
+		if (path.find("TryCompile") != std::string::npos) return true;
+		if (path.find("/CMakeTmp/") != std::string::npos) return true;
+		// Versioned CMakeFiles internals: CMakeFiles/3.x/
+		size_t p = path.find("/CMakeFiles/");
+		if (p != std::string::npos) {
+			size_t start = p + std::strlen("/CMakeFiles/");
+			if (start < path.size() && std::isdigit(static_cast<unsigned char>(path[start])))
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool isCMakeExecutable(const std::string &exe) {
+	const std::string base = basename_of(exe);
+	return (base == "cmake" || base == "cmake3");
+}
+
+// True only for: cmake -P <.../?>cmake_install.cmake
+static bool isCMakeInstallInvocation(const TraceElement &element) {
+	if (!isCMakeExecutable(element.executable)) return false;
+	for (size_t i = 0; i < element.command.size(); ++i) {
+		if (element.command[i] == "-P" && i + 1 < element.command.size()) {
+			if (basename_of(element.command[i + 1]) == "cmake_install.cmake") {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static std::string escape_if_needed_makefile(const std::string &s) {
+	std::string escaped;
+	escaped.reserve(s.size());
+	for (char c : s) {
+		if (c == '$') {
+			escaped += "$$";
+		} else if (c == '"') {
+			escaped += "\\\"";
+		} else {
+			escaped += c;
+		}
+	}
+	if (escaped.find_first_of(" \t\n\r\v\f") == std::string::npos)
+		return escaped;
+	return "\"" + escaped + "\"";
+}
+
+// Escape a string for safe inclusion inside a single double-quoted shell argument.
+// Escapes: backslash, double-quote, dollar, backtick, and newlines as \n.
+static std::string escape_for_double_quotes(const std::string &s) {
+	std::string out;
+	out.reserve(s.size());
+	bool has_space = false;
+	for (char c : s) {
+		switch (c) {
+			case '\\': out += "\\\\"; break;
+			case '"':  out += "\\\""; break;
+			case '$':  out += "\\$"; break;
+			case '`':  out += "\\`"; break;
+			case '\n': out += "\\n"; break;
+			case '\r': out += "\\r"; break;
+			case '\t': out += "\\t"; break;
+			case ' ': has_space = true; out += " "; break;
+			default:   out += c; break;
+		}
+	}
+	if (has_space) out = "\"" + out + "\"";
+	return out;
 }
 
 static void usage(const char *argv0) {
@@ -79,6 +186,7 @@ static void usage(const char *argv0) {
 		<< "\nOptions:\n"
 		<< "  -h, --help            Show this help and exit\n"
 		<< "  -t, --show-tops       List top-level outputs (sinks of read->write)\n"
+		<< "      --show-execs      Show execs sorted by EXEC_TS as echo lines\n"
 		<< "  -a, --artifacts       List written .so/.a and executable ELF files\n"
 		<< "  -T, --target <path>   Select a target to analyze its build chain\n"
 		<< "  -M, --emit-make       Emit Makefile dependency rules for --target\n"
@@ -108,6 +216,10 @@ static bool parse_options(int argc, char **argv) {
 			opt::out_path = argv[idx + 1];
 			continue;
 		}
+		if (a == "--show-execs") {
+			opt::show_execs = true;
+			continue;
+		}
 		if (a == "--show-summary") {
 			opt::show_summary = true;
 			continue;
@@ -117,13 +229,58 @@ static bool parse_options(int argc, char **argv) {
 	return true;
 }
 
+static bool is_command_empty(const std::vector<std::string> &cmd) {
+	if (cmd.empty()) return true;
+	for (const auto &s : cmd) {
+		if (!s.empty()) return false;
+	}
+	return true;
+}
+
+static void show_execs(std::vector<TraceElement> trace) {
+	// Sort by EXEC_TS ascending; stable for identical timestamps
+	std::stable_sort(trace.begin(), trace.end(), [](const TraceElement &a, const TraceElement &b) {
+		return a.exec_ts_ms < b.exec_ts_ms;
+	});
+	for (const TraceElement &e : trace) {
+		if (is_command_empty(e.command)) continue; // 忽略空命令
+		// Environment: added or changed -> set env=xxx
+		for (const std::string &kv : e.env_added) {
+			std::cout << "set env=" << escape_for_double_quotes(kv) << "\n";
+		}
+		for (const std::string &kv : e.env_changed) {
+			std::cout << "set env=" << escape_for_double_quotes(kv) << "\n";
+		}
+		// Environment: removed -> unset KEY
+		for (const std::string &k : e.env_removed) {
+			std::cout << "unset " << escape_for_double_quotes(k) << "\n";
+		}
+		// cd CWD
+		std::cout << "cd " << escape_for_double_quotes(e.cwd) << "\n";
+		// COMMAND (escape each item then join with space)
+		std::ostringstream joined;
+		bool first = true;
+		for (const std::string &arg : e.command) {
+			if (!first) joined << ' ';
+			first = false;
+			joined << escape_for_double_quotes(arg);
+		}
+		std::cout << joined.str() << "\n\n";
+	}
+}
+
 static void show_tops(const std::vector<TraceElement> &trace) {
 	std::set<std::string> readfiles, writefiles;
 	for (const TraceElement &element : trace) {
+		const bool isCMake = isCMakeExecutable(element.executable);
+		const bool isCMakeInstall = isCMakeInstallInvocation(element);
 		for (const std::string &writefile : element.writefiles) {
+			if (isCMakeProbePath(writefile)) continue;
+			if (isCMake && !isCMakeInstall) continue; // ignore writes from cmake except install script
 			writefiles.insert(writefile);
 		}
 		for (const std::string &readfile : element.readfiles) {
+			if (isCMakeProbePath(readfile)) continue;
 			readfiles.insert(readfile);
 		}
 	}
@@ -141,12 +298,17 @@ static void show_summary(const std::vector<TraceElement> &trace) {
 		std::cout << "<<<";
 		for (const std::string &readfile : element.readfiles) {
 			if (isSystemPath(readfile)) continue;
+			if (isCMakeProbePath(readfile)) continue;
 			std::cout << " " << readfile;
 		}
 		std::cout << "\n";
 		std::cout << ">>>";
+		const bool isCMake = isCMakeExecutable(element.executable);
+		const bool isCMakeInstall = isCMakeInstallInvocation(element);
 		for (const std::string &writefile : element.writefiles) {
 			if (isSystemPath(writefile)) continue;
+			if (isCMakeProbePath(writefile)) continue;
+			if (isCMake && !isCMakeInstall) continue; // ignore writes from cmake except install script
 			std::cout << " " << writefile;
 		}
 		std::cout << "\n\n";
@@ -154,15 +316,21 @@ static void show_summary(const std::vector<TraceElement> &trace) {
 }
 
 static void emit_make(const std::vector<TraceElement> &trace) {
+	int count = 0;
 	for (const TraceElement &element : trace) {
 		std::vector<std::string> readfiles, writefiles;
+		const bool isCMake = isCMakeExecutable(element.executable);
+		const bool isCMakeInstall = isCMakeInstallInvocation(element);
+		if (isCMake && !isCMakeInstall) continue; // ignore writes from cmake except install script
 		for (const std::string &writefile : element.writefiles) {
 			if (isSystemPath(writefile)) continue;
+			if (isCMakeProbePath(writefile)) continue;
 			writefiles.push_back(writefile);
 		}
 
 		for (const std::string &readfile : element.readfiles) {
 			if (isSystemPath(readfile)) continue;
+			if (isCMakeProbePath(readfile)) continue;
 			if (std::find(writefiles.begin(), writefiles.end(), readfile) != writefiles.end())
 			  continue;
 			readfiles.push_back(readfile);
@@ -187,10 +355,34 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 	    }
 	    std::cout << "\n";
 
+		// Prepare output directories (deduplicated)
+		auto dirname_of = [](const std::string &p) -> std::string {
+			auto pos = p.find_last_of('/');
+			if (pos == std::string::npos) return std::string();
+			if (pos == 0) return std::string("/");
+			return p.substr(0, pos);
+		};
+		std::set<std::string> outDirs;
+		for (const std::string &w : writefiles) {
+			std::string dir = dirname_of(w);
+			if (!dir.empty()) outDirs.insert(dir);
+		}
+		for (const std::string &d : outDirs) {
+			std::cout << "\t@" << "mkdir -p " << escape_if_needed_makefile(d) << "\n";
+		}
+		// Command
 		std::cout << "\t";
-		std::cout << "cd " << element.cwd << " && \\\n\t";
-		for (const std::string &arg : element.command) {
-			std::cout << " " << escape_if_needed(arg);
+		std::cout << "echo Compiling step " << (count ++) << " && ";
+		std::cout << "cd " << element.cwd << " && ";
+		if (element.command.size() > 0) {
+			for (const std::string &arg : element.command) {
+				std::cout << " " << escape_if_needed_makefile(arg);
+			}
+		} else {
+			std::cout << "touch ";
+			for (const std::string &w : writefiles) {
+				std::cout << " " << escape_if_needed_makefile(w);
+			}
 		}
 		std::cout << "\n\n";
 	}
@@ -201,6 +393,7 @@ int main(int argc, char **argv) {
 	  return 0;
 
 	std::vector<TraceElement> trace = read_trace(opt::trace_path);
+	if (opt::show_execs) show_execs(trace);
 	if (opt::show_tops) show_tops(trace);
 	if (opt::show_summary) show_summary(trace);
 	if (opt::emit_make) emit_make(trace);

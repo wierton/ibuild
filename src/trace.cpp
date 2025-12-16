@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <chrono>
 
 // ---------- Simple JSON writer ----------
 namespace json {
@@ -128,6 +129,68 @@ static bool should_ignore_path(const std::string &path) {
 	return false;
 }
 
+// ---------- Environment baseline and diff ----------
+extern char **environ;
+static std::unordered_map<std::string, std::string> g_env_baseline;
+
+static void load_env_baseline() {
+	g_env_baseline.clear();
+	if (!environ) return;
+	for (char **e = environ; *e; ++e) {
+		const char *entry = *e;
+		const char *eq = std::strchr(entry, '=');
+		if (!eq) continue;
+		std::string key(entry, eq - entry);
+		std::string val(eq + 1);
+		g_env_baseline[key] = val;
+	}
+}
+
+static std::unordered_map<std::string, std::string> vector_env_to_map(const std::vector<std::string> &envv) {
+	std::unordered_map<std::string, std::string> m;
+	for (const std::string &line : envv) {
+		auto pos = line.find('=');
+		if (pos == std::string::npos) continue;
+		std::string k = line.substr(0, pos);
+		std::string v = line.substr(pos + 1);
+		m[k] = v;
+	}
+	return m;
+}
+
+static void compute_env_delta(const std::unordered_map<std::string, std::string> &cur,
+                              const std::unordered_map<std::string, std::string> &base,
+                              std::vector<std::string> &added,      // K=V
+                              std::vector<std::string> &removed,    // K
+                              std::vector<std::string> &changed) {  // K=V (new)
+	added.clear(); removed.clear(); changed.clear();
+	auto should_ignore_key = [](const std::string &k) -> bool {
+		// Keys that often vary and are not useful to record
+		if (k == "PWD") return true;
+		return false;
+	};
+	for (const auto &kv : cur) {
+		const std::string &k = kv.first;
+		if (should_ignore_key(k)) continue;
+		auto it = base.find(k);
+		if (it == base.end()) {
+			added.push_back(k + "=" + kv.second);
+		} else if (it->second != kv.second) {
+			changed.push_back(k + "=" + kv.second);
+		}
+	}
+	for (const auto &kv : base) {
+		const std::string &k = kv.first;
+		if (should_ignore_key(k)) continue;
+		if (cur.find(k) == cur.end()) {
+			removed.push_back(k);
+		}
+	}
+	std::sort(added.begin(), added.end());
+	std::sort(removed.begin(), removed.end());
+	std::sort(changed.begin(), changed.end());
+}
+
 // Read a null-terminated string from tracee memory safely
 static std::string read_string_from_tracee(pid_t pid, unsigned long addr, size_t max_len = 1 << 16) {
 	std::string result;
@@ -175,8 +238,13 @@ struct ProcessInfo {
 	pid_t pid = -1;
 	std::string exe; // resolved post-exec via /proc/pid/exe
 	std::vector<std::string> command; // argv at execve
-	std::vector<std::string> env; // envp at execve
+	std::vector<std::string> env; // envp at execve (kept for compatibility; typically empty when diffs enabled)
+	// Environment deltas vs baseline
+	std::vector<std::string> env_added;   // "K=V"
+	std::vector<std::string> env_removed; // "K"
+	std::vector<std::string> env_changed; // "K=V" (new)
 	std::string cwd; // captured early
+	unsigned long long exec_ts_ms = 0; // epoch ms when exec completed
 
 	std::unordered_map<int, std::string> fd_to_path;
 	std::set<std::string> read_files;
@@ -184,6 +252,8 @@ struct ProcessInfo {
 
 	// Temporary storage for open/openat pending path
 	std::string pending_open_path;
+	// Temporary storage for rename destination
+	std::string pending_rename_dst;
 };
 
 struct SysState {
@@ -215,10 +285,13 @@ enum : long {
 	SYS_dup = 32,
 	SYS_dup2 = 33,
 	SYS_execve = 59,
+	SYS_rename = 82,
 	SYS_openat = 257,
+	SYS_renameat = 264,
 	SYS_preadv = 295,
 	SYS_pwritev = 296,
 	SYS_dup3 = 292,
+	SYS_renameat2 = 316,
 };
 
 static bool is_read_sys(long nr) {
@@ -280,6 +353,32 @@ static void handle_open_exit(ProcessInfo &pi, const user_regs_struct &regs) {
 	pi.pending_open_path.clear();
 }
 
+static void handle_rename_entry(ProcessInfo &pi, long sys_nr, const user_regs_struct &regs) {
+	pi.pending_rename_dst.clear();
+	if (sys_nr == SYS_rename) {
+		unsigned long newname = arg_reg_2(regs);
+		pi.pending_rename_dst = read_string_from_tracee(pi.pid, newname);
+	} else if (sys_nr == SYS_renameat) {
+		unsigned long newname = arg_reg_4(regs);
+		pi.pending_rename_dst = read_string_from_tracee(pi.pid, newname);
+	} else if (sys_nr == SYS_renameat2) {
+		unsigned long newname = arg_reg_4(regs);
+		pi.pending_rename_dst = read_string_from_tracee(pi.pid, newname);
+	}
+}
+
+static void handle_rename_exit(ProcessInfo &pi, const user_regs_struct &regs) {
+	if (pi.pending_rename_dst.empty()) return;
+	long ret = static_cast<long>(regs.rax);
+	if (ret == 0) {
+		// Success: consider destination as a write
+		if (!should_ignore_path(pi.pending_rename_dst) && path_looks_file(pi.pending_rename_dst)) {
+			pi.write_files.insert(pi.pending_rename_dst);
+		}
+	}
+	pi.pending_rename_dst.clear();
+}
+
 static void handle_dup_exit(ProcessInfo &pi, long sys_nr, const user_regs_struct &regs) {
 	long ret = static_cast<long>(regs.rax);
 	if (ret < 0) return;
@@ -309,10 +408,15 @@ static void capture_exec_info_on_entry(ProcessInfo &pi, const user_regs_struct &
 	unsigned long argv = arg_reg_2(regs);
 	unsigned long envp = arg_reg_3(regs);
 	pi.command = read_string_array_from_tracee(pi.pid, argv);
+	pi.env.clear();
+	pi.env_added.clear();
+	pi.env_removed.clear();
+	pi.env_changed.clear();
 	if (g_include_environ) {
-		pi.env = read_string_array_from_tracee(pi.pid, envp);
-	} else {
-		pi.env.clear();
+		std::vector<std::string> cur_env_vec = read_string_array_from_tracee(pi.pid, envp);
+		// store nothing into pi.env to keep minimal; compute delta instead
+		auto cur_map = vector_env_to_map(cur_env_vec);
+		compute_env_delta(cur_map, g_env_baseline, pi.env_added, pi.env_removed, pi.env_changed);
 	}
 	// initial EXE from syscall path; will refine on EXEC event
 	pi.exe = read_string_from_tracee(pi.pid, filename);
@@ -331,6 +435,11 @@ static void ensure_cwd(ProcessInfo &pi) {
 	if (pi.cwd.empty()) pi.cwd = get_cwd_of(pi.pid);
 }
 
+static unsigned long long now_ms() {
+	using namespace std::chrono;
+	return (unsigned long long)duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
 static void usage(const char *argv0) {
 	std::cerr
 		<< "Usage: " << argv0 << " [options] -- <command> [args...]\n"
@@ -346,6 +455,8 @@ int main(int argc, char **argv) {
 		usage(argv[0]);
 		return 1;
 	}
+	// Capture baseline environment before starting trace
+	load_env_baseline();
 
 	std::string out_path;
 	bool append_mode = false;
@@ -469,6 +580,8 @@ int main(int argc, char **argv) {
 							capture_exec_info_on_entry(pi, regs);
 						} else if (nr == SYS_open || nr == SYS_openat) {
 							handle_open_entry(pi, nr, regs);
+						} else if (nr == SYS_rename || nr == SYS_renameat || nr == SYS_renameat2) {
+							handle_rename_entry(pi, nr, regs);
 						} else if (nr == SYS_close) {
 							handle_close_entry(pi, regs);
 						} else if (is_read_sys(nr)) {
@@ -482,6 +595,8 @@ int main(int argc, char **argv) {
 						// exit
 						if (st.syscall_nr == SYS_open || st.syscall_nr == SYS_openat) {
 							handle_open_exit(pi, regs);
+						} else if (st.syscall_nr == SYS_rename || st.syscall_nr == SYS_renameat || st.syscall_nr == SYS_renameat2) {
+							handle_rename_exit(pi, regs);
 						} else if (st.syscall_nr == SYS_dup || st.syscall_nr == SYS_dup2 || st.syscall_nr == SYS_dup3) {
 							handle_dup_exit(pi, st.syscall_nr, regs);
 						}
@@ -519,6 +634,7 @@ int main(int argc, char **argv) {
 				} else if (event == PTRACE_EVENT_EXEC) {
 					ProcessInfo &pi = processes[pid];
 					update_exe_on_exec_event(pi);
+					pi.exec_ts_ms = now_ms();
 				}
 				if (ptrace(PTRACE_SYSCALL, pid, nullptr, nullptr) == -1) {
 					perror("PTRACE_SYSCALL event");
@@ -546,10 +662,21 @@ int main(int argc, char **argv) {
 		json::write_string(os, pi.exe);
 		os << ",\"COMMAND\":";
 		json::write_array(os, pi.command);
+		// Keep ENV field for compatibility but typically empty when diffs are used
 		os << ",\"ENV\":";
 		json::write_array(os, pi.env);
+		if (g_include_environ) {
+			os << ",\"ENV_ADDED\":";
+			json::write_array(os, pi.env_added);
+			os << ",\"ENV_REMOVED\":";
+			json::write_array(os, pi.env_removed);
+			os << ",\"ENV_CHANGED\":";
+			json::write_array(os, pi.env_changed);
+		}
 		os << ",\"CWD\":";
 		json::write_string(os, pi.cwd);
+		os << ",\"EXEC_TS\":";
+		os << pi.exec_ts_ms;
 		os << ",\"READ_FILES\":";
 		json::write_array(os, pi.read_files);
 		os << ",\"WRITE_FILES\":";
