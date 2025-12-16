@@ -180,6 +180,25 @@ static std::string escape_for_double_quotes(const std::string &s) {
 	return out;
 }
 
+// Parse environment vector of "KEY=VALUE" into a map
+static std::unordered_map<std::string, std::string>
+env_vec_to_map(const std::vector<std::string> &envv) {
+	std::unordered_map<std::string, std::string> m;
+	m.reserve(envv.size());
+	for (const std::string &kv : envv) {
+		auto pos = kv.find('=');
+		if (pos == std::string::npos) {
+			// KEY without '=', treat as empty value
+			m.emplace(kv, std::string());
+		} else {
+			std::string k = kv.substr(0, pos);
+			std::string v = kv.substr(pos + 1);
+			m.emplace(std::move(k), std::move(v));
+		}
+	}
+	return m;
+}
+
 static void usage(const char *argv0) {
 	std::cerr
 		<< "Usage: " << argv0 << " [options] <trace.json>\n"
@@ -242,21 +261,51 @@ static void show_execs(std::vector<TraceElement> trace) {
 	std::stable_sort(trace.begin(), trace.end(), [](const TraceElement &a, const TraceElement &b) {
 		return a.exec_ts_ms < b.exec_ts_ms;
 	});
+	std::unordered_map<std::string, std::string> prev_env_map;
+	bool has_prev_env = false;
+	std::string prev_cwd;
+	bool has_prev_cwd = false;
 	for (const TraceElement &e : trace) {
 		if (is_command_empty(e.command)) continue; // 忽略空命令
-		// Environment: added or changed -> set env=xxx
-		for (const std::string &kv : e.env_added) {
-			std::cout << "set env=" << escape_for_double_quotes(kv) << "\n";
+		// Environment differential output vs previous command's full env
+		const auto curr_env_map = env_vec_to_map(e.environment);
+		if (!has_prev_env) {
+			// For the first command, keep the original behavior using provided diffs
+			for (const std::string &kv : e.env_added) {
+				std::cout << "set " << escape_for_double_quotes(kv) << "\n";
+			}
+			for (const std::string &kv : e.env_changed) {
+				std::cout << "set " << escape_for_double_quotes(kv) << "\n";
+			}
+			for (const std::string &k : e.env_removed) {
+				std::cout << "unset " << escape_for_double_quotes(k) << "\n";
+			}
+		} else {
+			// Added or changed keys relative to previous command
+			for (const auto &entry : curr_env_map) {
+				const std::string &key = entry.first;
+				const std::string &val = entry.second;
+				auto it = prev_env_map.find(key);
+				if (it == prev_env_map.end()) {
+					std::string kv = key + "=" + val;
+					std::cout << "set " << escape_for_double_quotes(kv) << "\n";
+				} else if (it->second != val) {
+					std::string kv = key + "=" + val;
+					std::cout << "set " << escape_for_double_quotes(kv) << "\n";
+				}
+			}
+			// Removed keys relative to previous command
+			for (const auto &entry : prev_env_map) {
+				const std::string &key = entry.first;
+				if (curr_env_map.find(key) == curr_env_map.end()) {
+					std::cout << "unset " << escape_for_double_quotes(key) << "\n";
+				}
+			}
 		}
-		for (const std::string &kv : e.env_changed) {
-			std::cout << "set env=" << escape_for_double_quotes(kv) << "\n";
+		// cd CWD only when changed vs previous command
+		if (!has_prev_cwd || e.cwd != prev_cwd) {
+			std::cout << "cd " << escape_for_double_quotes(e.cwd) << "\n";
 		}
-		// Environment: removed -> unset KEY
-		for (const std::string &k : e.env_removed) {
-			std::cout << "unset " << escape_for_double_quotes(k) << "\n";
-		}
-		// cd CWD
-		std::cout << "cd " << escape_for_double_quotes(e.cwd) << "\n";
 		// COMMAND (escape each item then join with space)
 		std::ostringstream joined;
 		bool first = true;
@@ -266,6 +315,12 @@ static void show_execs(std::vector<TraceElement> trace) {
 			joined << escape_for_double_quotes(arg);
 		}
 		std::cout << joined.str() << "\n\n";
+		// Update previous env snapshot
+		prev_env_map = curr_env_map;
+		has_prev_env = true;
+		// Update previous cwd snapshot
+		prev_cwd = e.cwd;
+		has_prev_cwd = true;
 	}
 }
 
