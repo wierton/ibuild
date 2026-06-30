@@ -130,3 +130,20 @@ mkdir -p out/07
 ../build/ibuild analyze out/07/trace.json
 ../build/ibuild analyze --target tool.final --deps all out/07/trace.json
 ```
+
+## 08-copy-source
+
+Checks opt-in copy-source resolution for builds that copy source files to an
+intermediate directory before compiling them.
+The stress script covers single-file copies, chained copies, copying several
+files into a directory, copied headers, and recursive directory copies.
+
+```bash
+rm -rf out/08 08-copy-source/build
+mkdir -p out/08
+../build/ibuild trace -o out/08/trace.json -- make -C 08-copy-source clean all
+../build/ibuild analyze --compile-commands -o - out/08/trace.json
+../build/ibuild analyze --compile-commands --follow-cp -o - out/08/trace.json
+../build/ibuild analyze --follow-cp out/08/trace.json
+08-copy-source/run.sh
+```

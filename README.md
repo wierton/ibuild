@@ -55,6 +55,8 @@ Examples:
 # Analyze
 ./build/ibuild analyze --show-summary
 ./build/ibuild analyze
+./build/ibuild analyze --compile-commands
+./build/ibuild analyze --compile-commands --follow-cp
 ./build/ibuild analyze trace.json
 ./build/ibuild analyze --target build/app --deps all trace.json
 ./build/ibuild analyze --target build/app --deps direct trace.json
@@ -68,3 +70,5 @@ Examples:
 - Filters out pipes/sockets/anon in a best-effort way; regular files and device paths are included if visible.
 - `EXE` is updated on exec via `/proc/<pid>/exe`. `COMMAND` and environment deltas come from the `execve` entry.
 - Compiler driver commands (`gcc`, `g++`, `clang`, `clang++`, `cc`, `c++`, including common target-prefixed names like `x86_64-linux-gnu-gcc`) are emitted as `KIND=compile`. Their internal child processes such as `cc1`, assembler, and linker invocations are folded into the driver entry instead of being analyzed as separate commands.
+- `ibuild analyze --compile-commands` writes `compile_commands.json` by default. Add `-o -` to print it to stdout, or `-o <path>` for a custom path.
+- `--follow-cp` is opt-in. When enabled, analyze follows files produced by `cp` back to their original source path for Makefile dependencies and `compile_commands.json` source entries.

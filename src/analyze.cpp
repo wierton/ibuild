@@ -27,6 +27,8 @@ bool show_summary = false;
 bool artifacts = false;
 bool emit_make = false;
 bool show_execs = false;
+bool emit_compile_commands = false;
+bool follow_cp = false;
 std::vector<std::string> targets;
 std::string deps_mode = "all";
 std::string out_path;
@@ -45,6 +47,11 @@ struct TraceElement {
 	std::vector<std::string> readfiles;
 	std::vector<std::string> writefiles;
 	unsigned long long exec_ts_ms = 0;
+};
+
+struct CopySourceMap {
+	std::unordered_map<std::string, std::string> files;
+	std::vector<std::pair<std::string, std::string> > dirs;
 };
 
 static std::vector<TraceElement> read_trace(const std::string &path) {
@@ -101,6 +108,56 @@ static std::string basename_of(const std::string &p) {
 	if (pos == std::string::npos) return p;
 	if (pos + 1 >= p.size()) return std::string();
 	return p.substr(pos + 1);
+}
+
+static bool is_absolute_path(const std::string &p) {
+	return !p.empty() && p[0] == '/';
+}
+
+static std::string join_path(const std::string &base, const std::string &path) {
+	if (path.empty() || is_absolute_path(path)) return path;
+	if (base.empty() || base == "/") return "/" + path;
+	std::string clean_base = base;
+	while (clean_base.size() > 1 && clean_base[clean_base.size() - 1] == '/') {
+		clean_base.resize(clean_base.size() - 1);
+	}
+	return clean_base + "/" + path;
+}
+
+static std::string absolute_arg_path(const std::string &cwd, const std::string &arg) {
+	return join_path(cwd, arg);
+}
+
+static bool has_any_suffix(const std::string &s, const std::vector<std::string> &suffixes) {
+	for (const std::string &suffix : suffixes) {
+		if (s.size() >= suffix.size() &&
+		    s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool is_source_arg(const std::string &arg) {
+	static const std::vector<std::string> suffixes = {
+		".c", ".cc", ".cpp", ".cxx", ".C", ".m", ".mm", ".s", ".S"
+	};
+	return has_any_suffix(arg, suffixes);
+}
+
+static bool is_cp_command(const TraceElement &element) {
+	if (basename_of(element.executable) == "cp") return true;
+	if (!element.command.empty() && basename_of(element.command[0]) == "cp") return true;
+	return false;
+}
+
+static bool path_is_dir(const std::string &path) {
+	struct stat st{};
+	return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool path_has_trailing_slash(const std::string &path) {
+	return !path.empty() && path[path.size() - 1] == '/';
 }
 
 // Skip temporary I/O produced by CMake's compiler/ABI detection and try-compile phases
@@ -181,6 +238,168 @@ static std::string escape_if_needed_makefile(const std::string &s) {
 	return "\"" + escaped + "\"";
 }
 
+static std::string resolve_copy_source_once(const CopySourceMap &copy_sources, const std::string &path) {
+	auto it = copy_sources.files.find(path);
+	if (it != copy_sources.files.end()) return it->second;
+
+	size_t best_len = 0;
+	std::string best;
+	for (const auto &entry : copy_sources.dirs) {
+		const std::string &dst_dir = entry.first;
+		if (path.size() <= dst_dir.size()) continue;
+		if (path.compare(0, dst_dir.size(), dst_dir) != 0) continue;
+		if (path[dst_dir.size()] != '/') continue;
+		if (dst_dir.size() <= best_len) continue;
+		best_len = dst_dir.size();
+		best = join_path(entry.second, path.substr(dst_dir.size() + 1));
+	}
+	return best.empty() ? path : best;
+}
+
+static std::string resolve_copy_source(
+	const CopySourceMap &copy_sources,
+	const std::string &path) {
+	std::string cur = path;
+	std::set<std::string> seen;
+	for (;;) {
+		if (seen.find(cur) != seen.end()) return cur;
+		seen.insert(cur);
+		const std::string next = resolve_copy_source_once(copy_sources, cur);
+		if (next == cur) return cur;
+		cur = next;
+	}
+}
+
+static CopySourceMap
+build_copy_source_map(const std::vector<TraceElement> &trace) {
+	CopySourceMap copy_sources;
+
+	auto append_unique = [](std::vector<std::string> &v, const std::string &s) {
+		if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+	};
+	auto add_copy = [&](const std::string &dst, const std::string &src) {
+		if (!dst.empty() && !src.empty() && dst != src) copy_sources.files[dst] = src;
+	};
+	auto add_dir_copy = [&](const std::string &dst, const std::string &src) {
+		if (dst.empty() || src.empty() || dst == src) return;
+		copy_sources.dirs.push_back(std::make_pair(dst, src));
+	};
+
+	for (const TraceElement &element : trace) {
+		if (!is_cp_command(element)) continue;
+
+		std::vector<std::string> positional;
+		std::string target_dir;
+		bool force_file_target = false;
+		bool recursive = false;
+		for (size_t i = 1; i < element.command.size(); ++i) {
+			const std::string &arg = element.command[i];
+			if (arg.empty()) continue;
+			if (arg == "--") {
+				for (++i; i < element.command.size(); ++i) {
+					positional.push_back(element.command[i]);
+				}
+				break;
+			}
+			if (arg == "-t" || arg == "--target-directory") {
+				if (i + 1 < element.command.size()) target_dir = element.command[++i];
+				continue;
+			}
+			if (arg.rfind("--target-directory=", 0) == 0) {
+				target_dir = arg.substr(std::strlen("--target-directory="));
+				continue;
+			}
+			if (arg == "-T" || arg == "--no-target-directory") {
+				force_file_target = true;
+				continue;
+			}
+			if (arg == "-r" || arg == "-R" || arg == "-a" ||
+			    arg == "--recursive" || arg == "--archive") {
+				recursive = true;
+				continue;
+			}
+			if (arg.size() > 1 && arg[0] == '-' && arg[1] != '-' &&
+			    (arg.find('r') != std::string::npos ||
+			     arg.find('R') != std::string::npos ||
+			     arg.find('a') != std::string::npos)) {
+				recursive = true;
+				continue;
+			}
+			if (arg.rfind("-t", 0) == 0 && arg.size() > 2) {
+				target_dir = arg.substr(2);
+				continue;
+			}
+			if (arg[0] == '-') continue;
+			positional.push_back(arg);
+		}
+
+		if (!target_dir.empty()) {
+			const std::string abs_target_dir = absolute_arg_path(element.cwd, target_dir);
+			for (const std::string &src_arg : positional) {
+				const std::string src = absolute_arg_path(element.cwd, src_arg);
+				const std::string dst = join_path(abs_target_dir, basename_of(src_arg));
+				if (path_is_dir(src)) add_dir_copy(dst, src);
+				else add_copy(dst, src);
+			}
+			continue;
+		}
+		if (positional.size() >= 2) {
+			const std::string dst_arg = positional.back();
+			const std::string dst = absolute_arg_path(element.cwd, dst_arg);
+			const bool dst_is_dir = !force_file_target &&
+				(positional.size() > 2 || path_has_trailing_slash(dst_arg) ||
+				 (!recursive && path_is_dir(dst)));
+			for (size_t i = 0; i + 1 < positional.size(); ++i) {
+				const std::string src = absolute_arg_path(element.cwd, positional[i]);
+				const std::string mapped_dst = dst_is_dir ? join_path(dst, basename_of(positional[i])) : dst;
+				if (path_is_dir(src)) add_dir_copy(mapped_dst, src);
+				else add_copy(mapped_dst, src);
+			}
+			continue;
+		}
+
+		std::vector<std::string> reads;
+		std::vector<std::string> writes;
+		for (const std::string &readfile : element.readfiles) {
+			if (isSystemPath(readfile)) continue;
+			if (isCMakeProbePath(readfile)) continue;
+			append_unique(reads, readfile);
+		}
+		for (const std::string &writefile : element.writefiles) {
+			if (isSystemPath(writefile)) continue;
+			if (isCMakeProbePath(writefile)) continue;
+			append_unique(writes, writefile);
+		}
+
+		if (reads.empty() || writes.empty()) continue;
+		if (reads.size() == 1) {
+			for (const std::string &writefile : writes) {
+				add_copy(writefile, reads[0]);
+			}
+			continue;
+		}
+
+		for (const std::string &writefile : writes) {
+			const std::string write_base = basename_of(writefile);
+			for (const std::string &readfile : reads) {
+				if (writefile == readfile) continue;
+				if (basename_of(readfile) == write_base) {
+					add_copy(writefile, readfile);
+					break;
+				}
+			}
+		}
+	}
+
+	for (auto &entry : copy_sources.files) {
+		entry.second = resolve_copy_source(copy_sources, entry.second);
+	}
+	for (auto &entry : copy_sources.dirs) {
+		entry.second = resolve_copy_source(copy_sources, entry.second);
+	}
+	return copy_sources;
+}
+
 // Escape a string for safe inclusion inside a single double-quoted shell argument.
 // Escapes: backslash, double-quote, dollar, backtick, and newlines as \n.
 static std::string escape_for_double_quotes(const std::string &s) {
@@ -230,16 +449,21 @@ static void usage(const char *argv0) {
 		<< "When no trace path is provided, reads compile.json.\n"
 		<< "\nOptions:\n"
 		<< "  -h, --help            Show this help and exit.\n"
-			<< "  -t, --show-tops       List top-level outputs (sinks of read->write).\n"
-			<< "      --show-execs      Show commands sorted by EXEC_TS as replayable lines.\n"
-			<< "      --show-summary    Show each command with non-system reads and writes.\n"
-			<< "  -a, --artifacts       List written .so/.a and executable ELF files. (reserved)\n"
-			<< "  -T, --target <path>   Emit only this target's build chain. May be repeated;\n"
-			<< "                         comma-separated target lists are also accepted.\n"
-			<< "      --deps <mode>     Target expansion mode: all (default) or direct.\n"
-			<< "  -M, --emit-make       Emit Makefile dependency rules. This is the default\n"
-			<< "                         when no display option is specified.\n"
-			<< "  -o, --output <path>   Write output to file instead of stdout. (reserved)\n"
+		<< "  -t, --show-tops       List top-level outputs (sinks of read->write).\n"
+		<< "      --show-execs      Show commands sorted by EXEC_TS as replayable lines.\n"
+		<< "      --show-summary    Show each command with non-system reads and writes.\n"
+		<< "      --compile-commands\n"
+		<< "                         Generate compile_commands.json from compile entries.\n"
+		<< "      --follow-cp       Resolve dependencies and compile command source files\n"
+		<< "                         through cp-produced intermediate files.\n"
+		<< "  -a, --artifacts       List written .so/.a and executable ELF files. (reserved)\n"
+		<< "  -T, --target <path>   Emit only this target's build chain. May be repeated;\n"
+		<< "                         comma-separated target lists are also accepted.\n"
+		<< "      --deps <mode>     Target expansion mode: all (default) or direct.\n"
+		<< "  -M, --emit-make       Emit Makefile dependency rules. This is the default\n"
+		<< "                         when no display option is specified.\n"
+		<< "  -o, --output <path>   Write output to file instead of stdout. For\n"
+		<< "                         --compile-commands, default is compile_commands.json.\n"
 		<< "\nCommand grouping:\n"
 		<< "  `ibuild trace` emits KIND=compile for gcc/g++/clang/clang++/cc/c++ driver\n"
 		<< "  commands and folds internal compiler child processes into that one entry.\n";
@@ -290,6 +514,14 @@ static bool parse_options(int argc, char **argv) {
 			opt::show_summary = true;
 			continue;
 		}
+		if (a == "--compile-commands") {
+			opt::emit_compile_commands = true;
+			continue;
+		}
+		if (a == "--follow-cp" || a == "--resolve-cp") {
+			opt::follow_cp = true;
+			continue;
+		}
 		opt::trace_path = argv[idx];
 	}
 	if (opt::trace_path.empty()) {
@@ -304,6 +536,42 @@ static bool is_command_empty(const std::vector<std::string> &cmd) {
 		if (!s.empty()) return false;
 	}
 	return true;
+}
+
+static bool compiler_option_takes_value(const std::string &arg) {
+	static const std::unordered_set<std::string> opts = {
+		"-o", "-I", "-L", "-D", "-U", "-include", "-imacros", "-isystem",
+		"-iquote", "-idirafter", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
+		"-MF", "-MT", "-MQ", "-x", "-std", "-arch", "-target", "-Xlinker",
+		"-Xassembler", "-Xpreprocessor", "-Xclang", "-B", "-specs"
+	};
+	return opts.find(arg) != opts.end();
+}
+
+static std::vector<size_t> compile_source_arg_indices(const TraceElement &element) {
+	std::vector<size_t> indices;
+	for (size_t i = 1; i < element.command.size(); ++i) {
+		const std::string &arg = element.command[i];
+		if (arg.empty()) continue;
+		if (arg == "-o" && i + 1 < element.command.size()) { ++i; continue; }
+		if (arg.rfind("-o", 0) == 0 && arg.size() > 2) continue;
+		if (compiler_option_takes_value(arg)) {
+			if (i + 1 < element.command.size()) ++i;
+			continue;
+		}
+		if (arg[0] == '-') continue;
+		if (is_source_arg(arg)) indices.push_back(i);
+	}
+	return indices;
+}
+
+static std::string first_compile_output(const TraceElement &element) {
+	for (const std::string &writefile : element.writefiles) {
+		if (isSystemPath(writefile)) continue;
+		if (isCMakeProbePath(writefile)) continue;
+		return writefile;
+	}
+	return std::string();
 }
 
 static void show_execs(std::vector<TraceElement> trace) {
@@ -431,6 +699,7 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 	};
 	std::vector<Rule> rules;
 	std::unordered_map<std::string, size_t> primary_to_rule;
+	const CopySourceMap copy_sources = opt::follow_cp ? build_copy_source_map(trace) : CopySourceMap();
 
 	auto append_unique = [](std::vector<std::string> &v, const std::string &s) {
 		if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
@@ -451,9 +720,10 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 		for (const std::string &readfile : element.readfiles) {
 			if (isSystemPath(readfile)) continue;
 			if (isCMakeProbePath(readfile)) continue;
-			if (std::find(writefiles.begin(), writefiles.end(), readfile) != writefiles.end())
+			const std::string dep = opt::follow_cp ? resolve_copy_source(copy_sources, readfile) : readfile;
+			if (std::find(writefiles.begin(), writefiles.end(), dep) != writefiles.end())
 			  continue;
-			append_unique(readfiles, readfile);
+			append_unique(readfiles, dep);
 		}
 
 		if (writefiles.size() == 0) continue;
@@ -598,17 +868,70 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 	}
 }
 
+static void emit_compile_commands(const std::vector<TraceElement> &trace) {
+	json database = json::array();
+	const CopySourceMap copy_sources = opt::follow_cp ? build_copy_source_map(trace) : CopySourceMap();
+
+	for (const TraceElement &element : trace) {
+		if (element.kind != "compile") continue;
+		if (isCMakeProbeInvocation(element)) continue;
+		if (element.command.empty()) continue;
+
+		const std::vector<size_t> source_indices = compile_source_arg_indices(element);
+		if (source_indices.empty()) continue;
+
+		for (size_t source_index : source_indices) {
+			std::vector<std::string> args = element.command;
+			const std::string source_path = absolute_arg_path(element.cwd, args[source_index]);
+			const std::string resolved_source =
+				opt::follow_cp ? resolve_copy_source(copy_sources, source_path) : source_path;
+			if (opt::follow_cp && resolved_source != source_path) {
+				args[source_index] = resolved_source;
+			}
+
+			json entry;
+			entry["directory"] = element.cwd;
+			entry["file"] = resolved_source;
+			entry["arguments"] = args;
+			const std::string output = first_compile_output(element);
+			if (!output.empty()) entry["output"] = output;
+			database.push_back(entry);
+		}
+	}
+
+	std::cout << database.dump(2) << "\n";
+}
+
 int analyze_main(int argc, char **argv) {
 	if (!parse_options(argc, argv))
 	  return 0;
 
 	std::vector<TraceElement> trace = read_trace(opt::trace_path);
-	if (!opt::show_execs && !opt::show_tops && !opt::show_summary && !opt::emit_make) {
+	if (!opt::show_execs && !opt::show_tops && !opt::show_summary &&
+	    !opt::emit_compile_commands && !opt::emit_make) {
 		opt::emit_make = true;
 	}
+
+	if (opt::emit_compile_commands && opt::out_path.empty()) {
+		opt::out_path = "compile_commands.json";
+	}
+
+	std::ofstream out_file;
+	std::streambuf *old_cout = nullptr;
+	if (!opt::out_path.empty() && opt::out_path != "-") {
+		out_file.open(opt::out_path, std::ios::out | std::ios::binary | std::ios::trunc);
+		if (!out_file.good()) {
+			std::cerr << "Error: Failed to open output file " << opt::out_path << std::endl;
+			return 1;
+		}
+		old_cout = std::cout.rdbuf(out_file.rdbuf());
+	}
+
 	if (opt::show_execs) show_execs(trace);
 	if (opt::show_tops) show_tops(trace);
 	if (opt::show_summary) show_summary(trace);
+	if (opt::emit_compile_commands) emit_compile_commands(trace);
 	if (opt::emit_make) emit_make(trace);
+	if (old_cout) std::cout.rdbuf(old_cout);
 	return 0;
 }
