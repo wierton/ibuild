@@ -40,20 +40,21 @@ Makefile is the primary build entry.
 ```bash
 ./build/ibuild <subcommand> [options]
 ./build/ibuild trace [-o output.json] -- <command> [args...]
-./build/ibuild analyze [options] <trace.json>
+./build/ibuild analyze [options] [trace.json]
 ```
 
 Examples:
 
 ```bash
-# Print to stdout
+# Trace to compile.json
 ./build/ibuild trace -- /bin/echo hi
 
 # Save to file
 ./build/ibuild trace -o trace.json -- /bin/sh -c 'echo hi && cat /etc/hostname'
 
 # Analyze
-./build/ibuild analyze --show-summary trace.json
+./build/ibuild analyze --show-summary
+./build/ibuild analyze
 ./build/ibuild analyze trace.json
 ./build/ibuild analyze --target build/app --deps all trace.json
 ./build/ibuild analyze --target build/app --deps direct trace.json

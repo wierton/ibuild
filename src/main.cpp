@@ -14,9 +14,9 @@ static void usage(const char *argv0) {
 		<< "\nGlobal options:\n"
 		<< "  -h, --help Show this help and exit.\n"
 		<< "\nExamples:\n"
-		<< "  " << argv0 << " trace -o trace.json -- cmake --build build -j\n"
-		<< "  " << argv0 << " analyze --show-summary trace.json\n"
-		<< "  " << argv0 << " analyze -M trace.json\n"
+		<< "  " << argv0 << " trace -- cmake --build build -j\n"
+		<< "  " << argv0 << " analyze\n"
+		<< "  " << argv0 << " analyze --show-summary\n"
 		<< "\nUse `" << argv0 << " trace --help` or `" << argv0
 		<< " analyze --help` for subcommand options.\n";
 }

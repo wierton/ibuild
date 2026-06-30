@@ -225,8 +225,9 @@ env_vec_to_map(const std::vector<std::string> &envv) {
 
 static void usage(const char *argv0) {
 	std::cerr
-		<< "Usage: " << argv0 << " analyze [options] <trace.json>\n"
+		<< "Usage: " << argv0 << " analyze [options] [trace.json]\n"
 		<< "\nAnalyze JSON produced by `ibuild trace`.\n"
+		<< "When no trace path is provided, reads compile.json.\n"
 		<< "\nOptions:\n"
 		<< "  -h, --help            Show this help and exit.\n"
 			<< "  -t, --show-tops       List top-level outputs (sinks of read->write).\n"
@@ -245,10 +246,6 @@ static void usage(const char *argv0) {
 }
 
 static bool parse_options(int argc, char **argv) {
-	if (argc < 2) {
-		usage(argv[0]);
-		return false;
-	}
 	int idx = 1;
 	auto add_targets = [](const std::string &value) {
 		size_t start = 0;
@@ -294,6 +291,9 @@ static bool parse_options(int argc, char **argv) {
 			continue;
 		}
 		opt::trace_path = argv[idx];
+	}
+	if (opt::trace_path.empty()) {
+		opt::trace_path = "compile.json";
 	}
 	return true;
 }

@@ -1168,7 +1168,7 @@ static void usage(const char *argv0) {
 		<< "       " << argv0 << " trace [options] <command> [args...]\n"
 		<< "\nRun a command under ptrace and write a JSON build trace.\n"
 		<< "\nOptions:\n"
-		<< "  -o, --output <path>   Write JSON to file instead of stdout.\n"
+		<< "  -o, --output <path>   Write JSON to file (default: compile.json).\n"
 		<< "  -a, --append          Append entries to an existing JSON array file.\n"
 		<< "      --no-environ      Do not capture environment deltas.\n"
 		<< "  -h, --help            Show this help and exit.\n"
@@ -1187,7 +1187,7 @@ int trace_main(int argc, char **argv) {
 	// Capture baseline environment before starting trace
 	load_env_baseline();
 
-	std::string out_path;
+	std::string out_path = "compile.json";
 	bool append_mode = false;
 	int idx = 1;
 	for (; idx < argc; ++idx) {

@@ -7,6 +7,8 @@ make -C ..
 ```
 
 Run examples from this directory.
+Plain `ibuild trace ...` writes `compile.json`; the examples below use `-o`
+so each test keeps its trace under `out/`.
 
 ## 01-gcc-single
 
