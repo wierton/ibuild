@@ -1,13 +1,16 @@
-# ibuild_trace
+# ibuild
 
-Minimal `strace -f`-like tracer in C++17 that runs a command, follows child processes, and records which files each process actually reads and writes. Outputs a JSON array like:
+Minimal `strace -f`-like build tracer in C++14. It runs a command, follows child
+processes, records files each process reads and writes, and provides an analyzer
+for the resulting JSON.
 
 ```json
 [
   {
     "EXE": "/usr/bin/echo",
-    "command": ["/bin/echo", "hi"],
-    "env": ["PATH=/usr/bin:..."],
+    "KIND": "process",
+    "COMMAND": ["/bin/echo", "hi"],
+    "ENV": [],
     "CWD": "/home/user",
     "READ_FILES": ["/etc/ld.so.cache", "/lib/x86_64-linux-gnu/libc.so.6"],
     "WRITE_FILES": ["/dev/stdout"]
@@ -22,22 +25,30 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-Resulting binary: `build/ibuild_trace`
+Resulting binary: `build/ibuild`
 
 ## Usage
 
 ```bash
-./build/ibuild_trace [-o output.json] -- <command> [args...]
+./build/ibuild <subcommand> [options]
+./build/ibuild trace [-o output.json] -- <command> [args...]
+./build/ibuild analyze [options] <trace.json>
 ```
 
 Examples:
 
 ```bash
 # Print to stdout
-./build/ibuild_trace -- /bin/echo hi
+./build/ibuild trace -- /bin/echo hi
 
 # Save to file
-./build/ibuild_trace -o trace.json -- /bin/sh -c 'echo hi && cat /etc/hostname' 
+./build/ibuild trace -o trace.json -- /bin/sh -c 'echo hi && cat /etc/hostname'
+
+# Analyze
+./build/ibuild analyze --show-summary trace.json
+./build/ibuild analyze trace.json
+./build/ibuild analyze --target build/app --deps all trace.json
+./build/ibuild analyze --target build/app --deps direct trace.json
 ```
 
 ## Notes
@@ -46,7 +57,5 @@ Examples:
 - Follows fork/vfork/clone/exec.
 - Tracks real read*/write* syscalls (read, pread64, readv, preadv, write, pwrite64, writev, pwritev) and maps FDs to file paths via `/proc/<pid>/fd/<n>`.
 - Filters out pipes/sockets/anon in a best-effort way; regular files and device paths are included if visible.
-- `EXE` is updated on exec via `/proc/<pid>/exe`. `command` and `env` come from the `execve` entry.
-
-*** End Patch***  }``` ***!
-
+- `EXE` is updated on exec via `/proc/<pid>/exe`. `COMMAND` and environment deltas come from the `execve` entry.
+- Compiler driver commands (`gcc`, `g++`, `clang`, `clang++`, `cc`, `c++`, including common target-prefixed names like `x86_64-linux-gnu-gcc`) are emitted as `KIND=compile`. Their internal child processes such as `cc1`, assembler, and linker invocations are folded into the driver entry instead of being analyzed as separate commands.

@@ -27,13 +27,15 @@ bool show_summary = false;
 bool artifacts = false;
 bool emit_make = false;
 bool show_execs = false;
-std::string targets;
+std::vector<std::string> targets;
+std::string deps_mode = "all";
 std::string out_path;
 std::string trace_path;
 }
 
 struct TraceElement {
 	std::string executable;
+	std::string kind = "process";
 	std::string cwd;
 	std::vector<std::string> command;
 	std::vector<std::string> environment;
@@ -57,6 +59,9 @@ static std::vector<TraceElement> read_trace(const std::string &path) {
 	for (const json &element_json : elements_json) {
 		TraceElement element;
 		element.executable = element_json["EXE"];
+		if (element_json.find("KIND") != element_json.end()) {
+			element.kind = element_json["KIND"].get<std::string>();
+		}
 		element.cwd = element_json["CWD"];
 		element.command = element_json["COMMAND"].get<std::vector<std::string>>();
 		element.environment = element_json["ENV"].get<std::vector<std::string>>();
@@ -81,9 +86,14 @@ static std::vector<TraceElement> read_trace(const std::string &path) {
 }
 
 static bool isSystemPath(const std::string &path) {
+	if (path.empty()) return false;
 	return strncmp(&path[0], "/usr", std::min<int>(path.size(), 4)) == 0
 	    || strncmp(&path[0], "/etc", std::min<int>(path.size(), 4)) == 0
-	    || strncmp(&path[0], "/lib", std::min<int>(path.size(), 4)) == 0;
+	    || strncmp(&path[0], "/lib", std::min<int>(path.size(), 4)) == 0
+	    || strncmp(&path[0], "/tmp", std::min<int>(path.size(), 4)) == 0
+	    || strncmp(&path[0], "/run", std::min<int>(path.size(), 4)) == 0
+	    || strncmp(&path[0], "/proc", std::min<int>(path.size(), 5)) == 0
+	    || path.find("/.cache/ccache/") != std::string::npos;
 }
 
 static std::string basename_of(const std::string &p) {
@@ -136,6 +146,20 @@ static bool isCMakeInstallInvocation(const TraceElement &element) {
 				return true;
 			}
 		}
+	}
+	return false;
+}
+
+static bool isCMakeProbeInvocation(const TraceElement &element) {
+	if (isCMakeProbePath(element.cwd)) return true;
+	for (const std::string &arg : element.command) {
+		if (isCMakeProbePath(arg)) return true;
+	}
+	for (const std::string &readfile : element.readfiles) {
+		if (isCMakeProbePath(readfile)) return true;
+	}
+	for (const std::string &writefile : element.writefiles) {
+		if (isCMakeProbePath(writefile)) return true;
 	}
 	return false;
 }
@@ -201,16 +225,23 @@ env_vec_to_map(const std::vector<std::string> &envv) {
 
 static void usage(const char *argv0) {
 	std::cerr
-		<< "Usage: " << argv0 << " [options] <trace.json>\n"
+		<< "Usage: " << argv0 << " analyze [options] <trace.json>\n"
+		<< "\nAnalyze JSON produced by `ibuild trace`.\n"
 		<< "\nOptions:\n"
-		<< "  -h, --help            Show this help and exit\n"
-		<< "  -t, --show-tops       List top-level outputs (sinks of read->write)\n"
-		<< "      --show-execs      Show execs sorted by EXEC_TS as echo lines\n"
-		<< "  -a, --artifacts       List written .so/.a and executable ELF files\n"
-		<< "  -T, --target <path>   Select a target to analyze its build chain\n"
-		<< "  -M, --emit-make       Emit Makefile dependency rules for --target\n"
-		<< "  --summary             Emit Summary\n"
-		<< "  -o, --output <path>   Write output to file (default: stdout)\n";
+		<< "  -h, --help            Show this help and exit.\n"
+			<< "  -t, --show-tops       List top-level outputs (sinks of read->write).\n"
+			<< "      --show-execs      Show commands sorted by EXEC_TS as replayable lines.\n"
+			<< "      --show-summary    Show each command with non-system reads and writes.\n"
+			<< "  -a, --artifacts       List written .so/.a and executable ELF files. (reserved)\n"
+			<< "  -T, --target <path>   Emit only this target's build chain. May be repeated;\n"
+			<< "                         comma-separated target lists are also accepted.\n"
+			<< "      --deps <mode>     Target expansion mode: all (default) or direct.\n"
+			<< "  -M, --emit-make       Emit Makefile dependency rules. This is the default\n"
+			<< "                         when no display option is specified.\n"
+			<< "  -o, --output <path>   Write output to file instead of stdout. (reserved)\n"
+		<< "\nCommand grouping:\n"
+		<< "  `ibuild trace` emits KIND=compile for gcc/g++/clang/clang++/cc/c++ driver\n"
+		<< "  commands and folds internal compiler child processes into that one entry.\n";
 }
 
 static bool parse_options(int argc, char **argv) {
@@ -219,6 +250,16 @@ static bool parse_options(int argc, char **argv) {
 		return false;
 	}
 	int idx = 1;
+	auto add_targets = [](const std::string &value) {
+		size_t start = 0;
+		while (start <= value.size()) {
+			size_t comma = value.find(',', start);
+			std::string item = comma == std::string::npos ? value.substr(start) : value.substr(start, comma - start);
+			if (!item.empty()) opt::targets.push_back(item);
+			if (comma == std::string::npos) break;
+			start = comma + 1;
+		}
+	};
 	for (; idx < argc; ++idx) {
 		std::string a = argv[idx];
 		if (a == "-h" || a == "--help") { usage(argv[0]); return false; }
@@ -226,13 +267,22 @@ static bool parse_options(int argc, char **argv) {
 		if (a == "-a" || a == "--artifacts") { opt::artifacts = true; continue; }
 		if (a == "-T" || a == "--target") {
 			if (idx + 1 >= argc) { usage(argv[0]); return false; }
-			opt::targets = argv[++idx];
+			add_targets(argv[++idx]);
+			continue;
+		}
+		if (a == "--deps") {
+			if (idx + 1 >= argc) { usage(argv[0]); return false; }
+			opt::deps_mode = argv[++idx];
+			if (opt::deps_mode != "all" && opt::deps_mode != "direct") {
+				std::cerr << "Error: --deps must be `all` or `direct`\n";
+				return false;
+			}
 			continue;
 		}
 		if (a == "-M" || a == "--emit-make") { opt::emit_make = true; continue; }
 		if (a == "-o" || a == "--output") {
 			if (idx + 1 >= argc) { usage(argv[0]); return false; }
-			opt::out_path = argv[idx + 1];
+			opt::out_path = argv[++idx];
 			continue;
 		}
 		if (a == "--show-execs") {
@@ -349,7 +399,9 @@ static void show_tops(const std::vector<TraceElement> &trace) {
 
 static void show_summary(const std::vector<TraceElement> &trace) {
 	for (const TraceElement &element : trace) {
-		std::cout << element.executable << "\n";
+		std::cout << element.executable;
+		if (!element.kind.empty()) std::cout << " [" << element.kind << "]";
+		std::cout << "\n";
 		std::cout << "<<<";
 		for (const std::string &readfile : element.readfiles) {
 			if (isSystemPath(readfile)) continue;
@@ -372,15 +424,28 @@ static void show_summary(const std::vector<TraceElement> &trace) {
 
 static void emit_make(const std::vector<TraceElement> &trace) {
 	int count = 0;
+	struct Rule {
+		std::vector<std::string> targets;
+		std::vector<std::string> deps;
+		std::vector<const TraceElement*> commands;
+	};
+	std::vector<Rule> rules;
+	std::unordered_map<std::string, size_t> primary_to_rule;
+
+	auto append_unique = [](std::vector<std::string> &v, const std::string &s) {
+		if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+	};
+
 	for (const TraceElement &element : trace) {
 		std::vector<std::string> readfiles, writefiles;
 		const bool isCMake = isCMakeExecutable(element.executable);
 		const bool isCMakeInstall = isCMakeInstallInvocation(element);
 		if (isCMake && !isCMakeInstall) continue; // ignore writes from cmake except install script
+		if (isCMakeProbeInvocation(element)) continue;
 		for (const std::string &writefile : element.writefiles) {
 			if (isSystemPath(writefile)) continue;
 			if (isCMakeProbePath(writefile)) continue;
-			writefiles.push_back(writefile);
+			append_unique(writefiles, writefile);
 		}
 
 		for (const std::string &readfile : element.readfiles) {
@@ -388,24 +453,111 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 			if (isCMakeProbePath(readfile)) continue;
 			if (std::find(writefiles.begin(), writefiles.end(), readfile) != writefiles.end())
 			  continue;
-			readfiles.push_back(readfile);
+			append_unique(readfiles, readfile);
 		}
 
 		if (writefiles.size() == 0) continue;
-		else if (writefiles.size() == 1)
-		    std::cout << writefiles[0] << ":";
-		else if (writefiles.size() > 1) {
-		    std::cout << writefiles[0] << " \\\n";
-			for (auto i = 1u; i < writefiles.size(); i ++) {
-				std::cout << writefiles[i];
-				if (i + 1 == writefiles.size())
+
+		const std::string primary = writefiles[0];
+		auto it = primary_to_rule.find(primary);
+		if (it == primary_to_rule.end()) {
+			Rule rule;
+			rule.targets = writefiles;
+			rule.deps = readfiles;
+			rule.commands.push_back(&element);
+			primary_to_rule[primary] = rules.size();
+			rules.push_back(rule);
+		} else {
+			Rule &rule = rules[it->second];
+			for (const std::string &w : writefiles) append_unique(rule.targets, w);
+			for (const std::string &r : readfiles) append_unique(rule.deps, r);
+			rule.commands.push_back(&element);
+		}
+	}
+
+	std::unordered_map<std::string, size_t> target_to_rule;
+	for (size_t i = 0; i < rules.size(); ++i) {
+		for (const std::string &target : rules[i].targets) {
+			target_to_rule[target] = i;
+		}
+	}
+
+	auto target_matches = [](const std::string &actual, const std::string &requested) {
+		if (actual == requested) return true;
+		if (basename_of(actual) == requested) return true;
+		return actual.size() > requested.size() &&
+		       actual.compare(actual.size() - requested.size(), requested.size(), requested) == 0 &&
+		       actual[actual.size() - requested.size() - 1] == '/';
+	};
+	auto append_index_unique = [](std::vector<size_t> &v, size_t idx) {
+		if (std::find(v.begin(), v.end(), idx) == v.end()) v.push_back(idx);
+	};
+	auto find_producer = [&](const std::string &path, size_t &idx) {
+		auto it = target_to_rule.find(path);
+		if (it != target_to_rule.end()) {
+			idx = it->second;
+			return true;
+		}
+		for (const auto &entry : target_to_rule) {
+			if (target_matches(entry.first, path)) {
+				idx = entry.second;
+				return true;
+			}
+		}
+		return false;
+	};
+
+	std::vector<size_t> selected_rules;
+	if (opt::targets.empty()) {
+		for (size_t i = 0; i < rules.size(); ++i) selected_rules.push_back(i);
+	} else {
+		std::vector<size_t> queue;
+		for (const std::string &requested : opt::targets) {
+			bool found = false;
+			for (size_t i = 0; i < rules.size(); ++i) {
+				for (const std::string &target : rules[i].targets) {
+					if (!target_matches(target, requested)) continue;
+					append_index_unique(selected_rules, i);
+					append_index_unique(queue, i);
+					found = true;
+				}
+			}
+			if (!found) {
+				std::cerr << "Warning: target not found in trace: " << requested << "\n";
+			}
+		}
+
+		if (opt::deps_mode == "all") {
+			for (size_t q = 0; q < queue.size(); ++q) {
+				const Rule &rule = rules[queue[q]];
+				for (const std::string &dep : rule.deps) {
+					size_t dep_idx = 0;
+					if (!find_producer(dep, dep_idx)) continue;
+					if (std::find(selected_rules.begin(), selected_rules.end(), dep_idx) == selected_rules.end()) {
+						selected_rules.push_back(dep_idx);
+						queue.push_back(dep_idx);
+					}
+				}
+			}
+		}
+	}
+
+	for (size_t rule_idx : selected_rules) {
+		const Rule &rule = rules[rule_idx];
+		if (rule.targets.size() == 1)
+		    std::cout << rule.targets[0] << ":";
+		else if (rule.targets.size() > 1) {
+		    std::cout << rule.targets[0] << " \\\n";
+			for (auto i = 1u; i < rule.targets.size(); i ++) {
+				std::cout << rule.targets[i];
+				if (i + 1 == rule.targets.size())
 					std::cout << " &:";
-			    else
+				else
 					std::cout << "\\\n";
 			}
 		}
 	    
-	    for (const std::string &readfile : readfiles) {
+	    for (const std::string &readfile : rule.deps) {
 	        std::cout << " " << readfile;
 	    }
 	    std::cout << "\n";
@@ -418,36 +570,42 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 			return p.substr(0, pos);
 		};
 		std::set<std::string> outDirs;
-		for (const std::string &w : writefiles) {
+		for (const std::string &w : rule.targets) {
 			std::string dir = dirname_of(w);
 			if (!dir.empty()) outDirs.insert(dir);
 		}
 		for (const std::string &d : outDirs) {
 			std::cout << "\t@" << "mkdir -p " << escape_if_needed_makefile(d) << "\n";
 		}
-		// Command
-		std::cout << "\t";
-		std::cout << "echo Compiling step " << (count ++) << " && ";
-		std::cout << "cd " << element.cwd << " && ";
-		if (element.command.size() > 0) {
-			for (const std::string &arg : element.command) {
-				std::cout << " " << escape_if_needed_makefile(arg);
+		for (const TraceElement *element : rule.commands) {
+			// Command
+			std::cout << "\t";
+			std::cout << "echo Compiling step " << (count ++) << " && ";
+			std::cout << "cd " << element->cwd << " && ";
+			if (element->command.size() > 0) {
+				for (const std::string &arg : element->command) {
+					std::cout << " " << escape_if_needed_makefile(arg);
+				}
+			} else {
+				std::cout << "touch ";
+				for (const std::string &w : rule.targets) {
+					std::cout << " " << escape_if_needed_makefile(w);
+				}
 			}
-		} else {
-			std::cout << "touch ";
-			for (const std::string &w : writefiles) {
-				std::cout << " " << escape_if_needed_makefile(w);
-			}
+			std::cout << "\n";
 		}
-		std::cout << "\n\n";
+		std::cout << "\n";
 	}
 }
 
-int main(int argc, char **argv) {
+int analyze_main(int argc, char **argv) {
 	if (!parse_options(argc, argv))
 	  return 0;
 
 	std::vector<TraceElement> trace = read_trace(opt::trace_path);
+	if (!opt::show_execs && !opt::show_tops && !opt::show_summary && !opt::emit_make) {
+		opt::emit_make = true;
+	}
 	if (opt::show_execs) show_execs(trace);
 	if (opt::show_tops) show_tops(trace);
 	if (opt::show_summary) show_summary(trace);

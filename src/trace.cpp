@@ -19,6 +19,7 @@
 #include <set>
 #include <iostream>
 #include <sstream>
+#include <fstream>
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -112,6 +113,93 @@ static std::string strip_deleted_suffix(const std::string &p) {
 		return p.substr(0, p.size() - suf.size());
 	}
 	return p;
+}
+
+static std::string basename_of(const std::string &p) {
+	auto pos = p.find_last_of('/');
+	if (pos == std::string::npos) return p;
+	if (pos + 1 >= p.size()) return std::string();
+	return p.substr(pos + 1);
+}
+
+static bool is_version_suffix(const std::string &s) {
+	if (s.empty()) return false;
+	for (char c : s) {
+		if (!std::isdigit(static_cast<unsigned char>(c)) && c != '.') return false;
+	}
+	return true;
+}
+
+static bool ends_with(const std::string &s, const std::string &suffix) {
+	return s.size() >= suffix.size() &&
+	       s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+static bool has_compiler_driver_suffix(const std::string &base) {
+	static const char *const stems[] = {
+		"gcc", "g++", "clang", "clang++", "clang-cl", "cc", "c++"
+	};
+	for (const char *stem : stems) {
+		const std::string s(stem);
+		if (base == s || ends_with(base, "-" + s)) return true;
+	}
+	return false;
+}
+
+static bool is_compiler_driver_name(const std::string &name) {
+	std::string base = basename_of(name);
+	if (base.empty()) return false;
+	base = strip_deleted_suffix(base);
+
+	if (has_compiler_driver_suffix(base)) return true;
+
+	const size_t dash = base.find_last_of('-');
+	if (dash != std::string::npos && dash + 1 < base.size()) {
+		const std::string suffix = base.substr(dash + 1);
+		if (is_version_suffix(suffix)) {
+			base.resize(dash);
+			return has_compiler_driver_suffix(base);
+		}
+	}
+
+	return false;
+}
+
+static bool executable_basename_is(const std::string &exe, const std::string &name) {
+	const std::string base = basename_of(exe);
+	return base == name || ends_with(base, "-" + name);
+}
+
+static bool is_ar_executable_name(const std::string &exe) {
+	return executable_basename_is(exe, "ar");
+}
+
+static bool is_ranlib_executable_name(const std::string &exe) {
+	return executable_basename_is(exe, "ranlib");
+}
+
+static bool is_objcopy_executable_name(const std::string &exe) {
+	return executable_basename_is(exe, "objcopy");
+}
+
+static bool is_strip_executable_name(const std::string &exe) {
+	return executable_basename_is(exe, "strip");
+}
+
+static bool is_as_executable_name(const std::string &exe) {
+	return executable_basename_is(exe, "as");
+}
+
+static bool is_ld_executable_name(const std::string &exe) {
+	const std::string base = basename_of(exe);
+	return executable_basename_is(exe, "ld") ||
+	       base == "ld.bfd" || ends_with(base, "-ld.bfd") ||
+	       base == "ld.gold" || ends_with(base, "-ld.gold") ||
+	       base == "ld.lld" || ends_with(base, "-ld.lld");
+}
+
+static bool is_elfedit_executable_name(const std::string &exe) {
+	return executable_basename_is(exe, "elfedit");
 }
 
 // Global options
@@ -236,9 +324,12 @@ static std::vector<std::string> read_string_array_from_tracee(pid_t pid, unsigne
 // ---------- Tracing structures ----------
 struct ProcessInfo {
 	pid_t pid = -1;
+	pid_t parent_pid = -1;
+	pid_t group_pid = -1; // compiler driver pid when collapsed into a compile command
 	std::string exe; // resolved post-exec via /proc/pid/exe
 	std::vector<std::string> command; // argv at execve
 	std::vector<std::string> env; // envp at execve (kept for compatibility; typically empty when diffs enabled)
+	std::string command_kind = "process";
 	// Environment deltas vs baseline
 	std::vector<std::string> env_added;   // "K=V"
 	std::vector<std::string> env_removed; // "K"
@@ -260,6 +351,13 @@ struct SysState {
 	bool in_syscall = false;
 	long syscall_nr = -1;
 };
+
+static bool is_semantic_command_kind(const std::string &kind) {
+	return kind == "compile" || kind == "compile-internal" ||
+	       kind == "archive" || kind == "ranlib" ||
+	       kind == "objcopy" || kind == "strip" ||
+	       kind == "assemble" || kind == "link" || kind == "elfedit";
+}
 
 // x86_64 syscall argument accessors
 unsigned long arg_reg_1(const user_regs_struct &r) { return r.rdi; }
@@ -429,6 +527,29 @@ static void update_exe_on_exec_event(ProcessInfo &pi) {
 	std::string ex = get_exe_of(pi.pid);
 	if (!ex.empty()) pi.exe = ex;
 	if (pi.cwd.empty()) pi.cwd = get_cwd_of(pi.pid);
+	const std::string command0 = pi.command.empty() ? std::string() : pi.command[0];
+	if (pi.group_pid != -1 && pi.group_pid != pi.pid) {
+		pi.command_kind = "compile-internal";
+	} else if (is_compiler_driver_name(pi.exe) || is_compiler_driver_name(command0)) {
+		pi.command_kind = "compile";
+		pi.group_pid = pi.pid;
+	} else if (is_ar_executable_name(pi.exe) || is_ar_executable_name(command0)) {
+		pi.command_kind = "archive";
+	} else if (is_ranlib_executable_name(pi.exe) || is_ranlib_executable_name(command0)) {
+		pi.command_kind = "ranlib";
+	} else if (is_objcopy_executable_name(pi.exe) || is_objcopy_executable_name(command0)) {
+		pi.command_kind = "objcopy";
+	} else if (is_strip_executable_name(pi.exe) || is_strip_executable_name(command0)) {
+		pi.command_kind = "strip";
+	} else if (is_as_executable_name(pi.exe) || is_as_executable_name(command0)) {
+		pi.command_kind = "assemble";
+	} else if (is_ld_executable_name(pi.exe) || is_ld_executable_name(command0)) {
+		pi.command_kind = "link";
+	} else if (is_elfedit_executable_name(pi.exe) || is_elfedit_executable_name(command0)) {
+		pi.command_kind = "elfedit";
+	} else {
+		pi.command_kind = "process";
+	}
 }
 
 static void ensure_cwd(ProcessInfo &pi) {
@@ -440,17 +561,599 @@ static unsigned long long now_ms() {
 	return (unsigned long long)duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
-static void usage(const char *argv0) {
-	std::cerr
-		<< "Usage: " << argv0 << " [options] -- <command> [args...]\n"
-		<< "\nOptions:\n"
-		<< "  -o, --output <path>   Write JSON to file instead of stdout\n"
-		<< "  -a, --append          Append JSON entries to existing array file\n"
-		<< "      --no-environ      Do not capture or output process environment\n"
-		<< "  -h, --help            Show this help and exit\n";
+static bool is_absolute_path(const std::string &p) {
+	return !p.empty() && p[0] == '/';
 }
 
-int main(int argc, char **argv) {
+static std::string dirname_of(const std::string &p) {
+	auto pos = p.find_last_of('/');
+	if (pos == std::string::npos) return std::string();
+	if (pos == 0) return std::string("/");
+	return p.substr(0, pos);
+}
+
+static std::string join_path(const std::string &base, const std::string &path) {
+	if (path.empty() || is_absolute_path(path)) return path;
+	if (base.empty() || base == "/") return "/" + path;
+	return base + "/" + path;
+}
+
+static std::string absolute_arg_path(const std::string &cwd, const std::string &arg) {
+	if (arg.empty()) return {};
+	return strip_deleted_suffix(join_path(cwd, arg));
+}
+
+static bool has_any_suffix(const std::string &s, const std::vector<std::string> &suffixes) {
+	for (const std::string &suffix : suffixes) {
+		if (ends_with(s, suffix)) return true;
+	}
+	return false;
+}
+
+static bool is_source_arg(const std::string &arg) {
+	static const std::vector<std::string> suffixes = {
+		".c", ".cc", ".cpp", ".cxx", ".C", ".m", ".mm", ".s", ".S"
+	};
+	return has_any_suffix(arg, suffixes);
+}
+
+static bool is_link_input_arg(const std::string &arg) {
+	static const std::vector<std::string> suffixes = {
+		".o", ".lo", ".a", ".so", ".dylib"
+	};
+	return has_any_suffix(arg, suffixes) || arg.find(".so.") != std::string::npos;
+}
+
+static bool path_exists_file(const std::string &path) {
+	struct stat st{};
+	return ::stat(path.c_str(), &st) == 0 && !S_ISDIR(st.st_mode);
+}
+
+static std::string replace_suffix(const std::string &path, const std::string &suffix) {
+	const std::string dir = dirname_of(path);
+	std::string base = basename_of(path);
+	auto dot = base.find_last_of('.');
+	if (dot != std::string::npos) base.resize(dot);
+	const std::string out = base + suffix;
+	return dir.empty() ? out : dir + "/" + out;
+}
+
+static bool gcc_option_takes_value(const std::string &arg) {
+	static const std::unordered_set<std::string> opts = {
+		"-o", "-I", "-L", "-D", "-U", "-include", "-imacros", "-isystem",
+		"-iquote", "-idirafter", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
+		"-MF", "-MT", "-MQ", "-x", "-std", "-arch", "-target", "-Xlinker",
+		"-Xassembler", "-Xpreprocessor", "-Xclang", "-B", "-specs"
+	};
+	return opts.find(arg) != opts.end();
+}
+
+static bool extract_quoted_include(const std::string &line, std::string &included) {
+	size_t i = 0;
+	while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
+	if (i >= line.size() || line[i] != '#') return false;
+	++i;
+	while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
+	const std::string word = "include";
+	if (line.compare(i, word.size(), word) != 0) return false;
+	i += word.size();
+	while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
+	if (i >= line.size() || line[i] != '"') return false;
+	++i;
+	size_t end = line.find('"', i);
+	if (end == std::string::npos) return false;
+	included = line.substr(i, end - i);
+	return !included.empty();
+}
+
+static void collect_local_includes(const std::string &path,
+                                   const std::vector<std::string> &include_dirs,
+                                   std::set<std::string> &read_files,
+                                   std::set<std::string> &visited) {
+	const std::string abs = strip_deleted_suffix(path);
+	if (visited.find(abs) != visited.end()) return;
+	visited.insert(abs);
+
+	std::ifstream ifs(abs);
+	if (!ifs.good()) return;
+
+	std::string line;
+	while (std::getline(ifs, line)) {
+		std::string included;
+		if (!extract_quoted_include(line, included)) continue;
+
+		std::vector<std::string> search_dirs;
+		const std::string source_dir = dirname_of(abs);
+		if (!source_dir.empty()) search_dirs.push_back(source_dir);
+		search_dirs.insert(search_dirs.end(), include_dirs.begin(), include_dirs.end());
+
+		for (const std::string &dir : search_dirs) {
+			const std::string candidate = join_path(dir, included);
+			if (!path_exists_file(candidate)) continue;
+			read_files.insert(candidate);
+			collect_local_includes(candidate, include_dirs, read_files, visited);
+			break;
+		}
+	}
+}
+
+static void normalize_compile_entry(ProcessInfo &pi) {
+	if (pi.command_kind != "compile" || pi.command.empty()) return;
+
+	std::set<std::string> read_files;
+	std::set<std::string> write_files;
+	std::vector<std::string> source_files;
+	std::vector<std::string> include_dirs;
+	std::vector<std::string> library_dirs;
+
+	bool compile_only = false;
+	bool preprocess_only = false;
+	bool assemble_only = false;
+	std::string explicit_output;
+
+	for (size_t i = 1; i < pi.command.size(); ++i) {
+		const std::string &arg = pi.command[i];
+		if (arg.empty()) continue;
+
+		if (arg == "-c") { compile_only = true; continue; }
+		if (arg == "-E") { preprocess_only = true; continue; }
+		if (arg == "-S") { assemble_only = true; continue; }
+
+		if (arg == "-o" && i + 1 < pi.command.size()) {
+			explicit_output = absolute_arg_path(pi.cwd, pi.command[++i]);
+			continue;
+		}
+		if (arg.rfind("-o", 0) == 0 && arg.size() > 2) {
+			explicit_output = absolute_arg_path(pi.cwd, arg.substr(2));
+			continue;
+		}
+
+		if (arg == "-I" && i + 1 < pi.command.size()) {
+			include_dirs.push_back(absolute_arg_path(pi.cwd, pi.command[++i]));
+			continue;
+		}
+		if (arg.rfind("-I", 0) == 0 && arg.size() > 2) {
+			include_dirs.push_back(absolute_arg_path(pi.cwd, arg.substr(2)));
+			continue;
+		}
+		if (arg == "-L" && i + 1 < pi.command.size()) {
+			library_dirs.push_back(absolute_arg_path(pi.cwd, pi.command[++i]));
+			continue;
+		}
+		if (arg.rfind("-L", 0) == 0 && arg.size() > 2) {
+			library_dirs.push_back(absolute_arg_path(pi.cwd, arg.substr(2)));
+			continue;
+		}
+		if (arg == "-l" && i + 1 < pi.command.size()) {
+			const std::string lib = pi.command[++i];
+			for (const std::string &dir : library_dirs) {
+				const std::string so = join_path(dir, "lib" + lib + ".so");
+				const std::string a = join_path(dir, "lib" + lib + ".a");
+				if (path_exists_file(so)) { read_files.insert(so); break; }
+				if (path_exists_file(a)) { read_files.insert(a); break; }
+			}
+			continue;
+		}
+		if (arg.rfind("-l", 0) == 0 && arg.size() > 2) {
+			const std::string lib = arg.substr(2);
+			for (const std::string &dir : library_dirs) {
+				const std::string so = join_path(dir, "lib" + lib + ".so");
+				const std::string a = join_path(dir, "lib" + lib + ".a");
+				if (path_exists_file(so)) { read_files.insert(so); break; }
+				if (path_exists_file(a)) { read_files.insert(a); break; }
+			}
+			continue;
+		}
+		if ((arg == "-iquote" || arg == "-isystem" || arg == "-idirafter") && i + 1 < pi.command.size()) {
+			include_dirs.push_back(absolute_arg_path(pi.cwd, pi.command[++i]));
+			continue;
+		}
+		if ((arg == "-include" || arg == "-imacros") && i + 1 < pi.command.size()) {
+			const std::string include_file = absolute_arg_path(pi.cwd, pi.command[++i]);
+			if (path_exists_file(include_file)) read_files.insert(include_file);
+			continue;
+		}
+
+		if (gcc_option_takes_value(arg)) {
+			if (i + 1 < pi.command.size()) ++i;
+			continue;
+		}
+		if (arg[0] == '-') {
+			continue;
+		}
+
+		const std::string abs = absolute_arg_path(pi.cwd, arg);
+		if (is_source_arg(arg)) {
+			source_files.push_back(abs);
+			read_files.insert(abs);
+		} else if (is_link_input_arg(arg)) {
+			read_files.insert(abs);
+		}
+	}
+
+	for (const std::string &src : source_files) {
+		std::set<std::string> visited;
+		collect_local_includes(src, include_dirs, read_files, visited);
+	}
+
+	if (!explicit_output.empty()) {
+		if (!preprocess_only || explicit_output != "-") {
+			write_files.insert(explicit_output);
+		}
+	} else if (!source_files.empty()) {
+		if (compile_only) {
+			write_files.insert(absolute_arg_path(pi.cwd, replace_suffix(basename_of(source_files.front()), ".o")));
+		} else if (assemble_only) {
+			write_files.insert(absolute_arg_path(pi.cwd, replace_suffix(basename_of(source_files.front()), ".s")));
+		} else if (!preprocess_only) {
+			write_files.insert(absolute_arg_path(pi.cwd, "a.out"));
+		}
+	}
+
+	pi.read_files = read_files;
+	pi.write_files = write_files;
+}
+
+static void normalize_ar_entry(ProcessInfo &pi) {
+	if (pi.command_kind != "archive" || pi.command.size() < 3) return;
+
+	std::set<std::string> read_files;
+	std::set<std::string> write_files;
+
+	size_t archive_idx = 0;
+	for (size_t i = 1; i < pi.command.size(); ++i) {
+		const std::string &arg = pi.command[i];
+		if (arg.empty()) continue;
+		if (i == 1 && arg.find('/') == std::string::npos && arg.find('.') == std::string::npos) continue;
+		if (arg[0] == '-' && arg.find(".a") == std::string::npos) continue;
+		if (archive_idx == 0) {
+			archive_idx = i;
+			break;
+		}
+	}
+	if (archive_idx == 0 || archive_idx >= pi.command.size()) return;
+
+	write_files.insert(absolute_arg_path(pi.cwd, pi.command[archive_idx]));
+	for (size_t i = archive_idx + 1; i < pi.command.size(); ++i) {
+		const std::string &arg = pi.command[i];
+		if (is_link_input_arg(arg)) {
+			read_files.insert(absolute_arg_path(pi.cwd, arg));
+		}
+	}
+
+	pi.read_files = read_files;
+	pi.write_files = write_files;
+}
+
+static void normalize_ranlib_entry(ProcessInfo &pi) {
+	if (pi.command_kind != "ranlib" || pi.command.size() < 2) return;
+
+	for (size_t i = 1; i < pi.command.size(); ++i) {
+		const std::string &arg = pi.command[i];
+		if (arg.empty() || arg[0] == '-') continue;
+		if (!ends_with(arg, ".a")) continue;
+		const std::string archive = absolute_arg_path(pi.cwd, arg);
+		pi.read_files.clear();
+		pi.write_files.clear();
+		pi.read_files.insert(archive);
+		pi.write_files.insert(archive);
+		return;
+	}
+}
+
+static bool objcopy_option_takes_value(const std::string &arg) {
+	static const std::unordered_set<std::string> opts = {
+		"-I", "-O", "-B", "-R", "-j", "-N", "-K", "-L", "-G", "-W",
+		"--input-target", "--output-target", "--binary-architecture",
+		"--remove-section", "--only-section", "--strip-symbol",
+		"--keep-symbol", "--localize-symbol", "--globalize-symbol",
+		"--weaken-symbol", "--redefine-sym", "--rename-section",
+		"--set-section-flags", "--change-section-address",
+		"--change-section-lma", "--change-section-vma",
+		"--change-start", "--adjust-start", "--set-start"
+	};
+	return opts.find(arg) != opts.end();
+}
+
+static bool strip_option_takes_value(const std::string &arg) {
+	static const std::unordered_set<std::string> opts = {
+		"-o", "-I", "-O", "-F", "-R", "-K", "-N",
+		"--output-file", "--input-target", "--output-target", "--target",
+		"--remove-section", "--keep-section", "--strip-symbol",
+		"--keep-symbol"
+	};
+	return opts.find(arg) != opts.end();
+}
+
+static bool parse_key_file_option(const std::string &arg, const std::string &prefix, std::string &file) {
+	if (arg.rfind(prefix, 0) != 0) return false;
+	const size_t eq = arg.find('=');
+	if (eq == std::string::npos || eq + 1 >= arg.size()) return false;
+	file = arg.substr(eq + 1);
+	return true;
+}
+
+static void normalize_objcopy_entry(ProcessInfo &pi) {
+	if (pi.command_kind != "objcopy" || pi.command.size() < 2) return;
+
+	std::set<std::string> read_files;
+	std::set<std::string> write_files;
+	std::vector<std::string> positional;
+
+	for (size_t i = 1; i < pi.command.size(); ++i) {
+		const std::string &arg = pi.command[i];
+		if (arg.empty()) continue;
+
+		std::string section_file;
+		if (parse_key_file_option(arg, "--add-section", section_file) ||
+		    parse_key_file_option(arg, "--update-section", section_file) ||
+		    parse_key_file_option(arg, "--add-symbol", section_file)) {
+			const size_t colon = section_file.find(':');
+			if (colon != std::string::npos) section_file.resize(colon);
+			if (!section_file.empty()) read_files.insert(absolute_arg_path(pi.cwd, section_file));
+			continue;
+		}
+		if (parse_key_file_option(arg, "--dump-section", section_file)) {
+			if (!section_file.empty()) write_files.insert(absolute_arg_path(pi.cwd, section_file));
+			continue;
+		}
+		if (arg.rfind("--add-gnu-debuglink=", 0) == 0) {
+			read_files.insert(absolute_arg_path(pi.cwd, arg.substr(std::strlen("--add-gnu-debuglink="))));
+			continue;
+		}
+
+		if (objcopy_option_takes_value(arg)) {
+			if (i + 1 < pi.command.size()) ++i;
+			continue;
+		}
+		if (arg[0] == '-') continue;
+		positional.push_back(arg);
+	}
+
+	if (positional.size() >= 2) {
+		read_files.insert(absolute_arg_path(pi.cwd, positional[positional.size() - 2]));
+		write_files.insert(absolute_arg_path(pi.cwd, positional[positional.size() - 1]));
+	} else if (positional.size() == 1) {
+		const std::string file = absolute_arg_path(pi.cwd, positional[0]);
+		read_files.insert(file);
+		write_files.insert(file);
+	}
+
+	pi.read_files = read_files;
+	pi.write_files = write_files;
+}
+
+static void normalize_strip_entry(ProcessInfo &pi) {
+	if (pi.command_kind != "strip" || pi.command.size() < 2) return;
+
+	std::set<std::string> read_files;
+	std::set<std::string> write_files;
+	std::vector<std::string> positional;
+	std::string explicit_output;
+
+	for (size_t i = 1; i < pi.command.size(); ++i) {
+		const std::string &arg = pi.command[i];
+		if (arg.empty()) continue;
+
+		if ((arg == "-o" || arg == "--output-file") && i + 1 < pi.command.size()) {
+			explicit_output = absolute_arg_path(pi.cwd, pi.command[++i]);
+			continue;
+		}
+		if (arg.rfind("-o", 0) == 0 && arg.size() > 2) {
+			explicit_output = absolute_arg_path(pi.cwd, arg.substr(2));
+			continue;
+		}
+		if (arg.rfind("--output-file=", 0) == 0) {
+			explicit_output = absolute_arg_path(pi.cwd, arg.substr(std::strlen("--output-file=")));
+			continue;
+		}
+
+		if (strip_option_takes_value(arg)) {
+			if (i + 1 < pi.command.size()) ++i;
+			continue;
+		}
+		if (arg[0] == '-') continue;
+		positional.push_back(arg);
+	}
+
+	if (!explicit_output.empty() && !positional.empty()) {
+		read_files.insert(absolute_arg_path(pi.cwd, positional.front()));
+		write_files.insert(explicit_output);
+	} else {
+		for (const std::string &arg : positional) {
+			const std::string file = absolute_arg_path(pi.cwd, arg);
+			read_files.insert(file);
+			write_files.insert(file);
+		}
+	}
+
+	pi.read_files = read_files;
+	pi.write_files = write_files;
+}
+
+static bool assembler_option_takes_value(const std::string &arg) {
+	static const std::unordered_set<std::string> opts = {
+		"-o", "-I", "--defsym", "--gdwarf-sections", "--debug-prefix-map"
+	};
+	return opts.find(arg) != opts.end();
+}
+
+static void normalize_assemble_entry(ProcessInfo &pi) {
+	if (pi.command_kind != "assemble" || pi.command.size() < 2) return;
+
+	std::set<std::string> read_files;
+	std::set<std::string> write_files;
+	std::string explicit_output;
+
+	for (size_t i = 1; i < pi.command.size(); ++i) {
+		const std::string &arg = pi.command[i];
+		if (arg.empty()) continue;
+		if (arg == "-o" && i + 1 < pi.command.size()) {
+			explicit_output = absolute_arg_path(pi.cwd, pi.command[++i]);
+			continue;
+		}
+		if (arg.rfind("-o", 0) == 0 && arg.size() > 2) {
+			explicit_output = absolute_arg_path(pi.cwd, arg.substr(2));
+			continue;
+		}
+		if (assembler_option_takes_value(arg)) {
+			if (i + 1 < pi.command.size()) ++i;
+			continue;
+		}
+		if (arg[0] == '-') continue;
+		read_files.insert(absolute_arg_path(pi.cwd, arg));
+	}
+
+	write_files.insert(explicit_output.empty() ? absolute_arg_path(pi.cwd, "a.out") : explicit_output);
+	pi.read_files = read_files;
+	pi.write_files = write_files;
+}
+
+static bool linker_option_takes_value(const std::string &arg) {
+	static const std::unordered_set<std::string> opts = {
+		"-o", "-L", "-l", "-T", "-u", "-e", "-m", "-b", "-A", "-F", "-f",
+		"-soname", "--soname", "--entry", "--format", "--oformat",
+		"--dynamic-linker", "--sysroot", "--build-id", "--hash-style",
+		"--eh-frame-hdr", "--exclude-libs", "--version-script",
+		"--undefined", "--defsym", "--wrap", "--Map", "-Map",
+		"--dependency-file"
+	};
+	return opts.find(arg) != opts.end();
+}
+
+static bool linker_joined_option_with_value(const std::string &arg, const std::string &prefix, std::string &value) {
+	if (arg.rfind(prefix, 0) != 0 || arg.size() <= prefix.size()) return false;
+	value = arg.substr(prefix.size());
+	return true;
+}
+
+static void add_local_library_input(const std::string &cwd,
+                                    const std::vector<std::string> &library_dirs,
+                                    const std::string &lib,
+                                    std::set<std::string> &read_files) {
+	for (const std::string &dir : library_dirs) {
+		const std::string so = join_path(dir, "lib" + lib + ".so");
+		const std::string a = join_path(dir, "lib" + lib + ".a");
+		if (path_exists_file(so)) { read_files.insert(so); return; }
+		if (path_exists_file(a)) { read_files.insert(a); return; }
+	}
+	(void)cwd;
+}
+
+static void normalize_link_entry(ProcessInfo &pi) {
+	if (pi.command_kind != "link" || pi.command.size() < 2) return;
+
+	std::set<std::string> read_files;
+	std::set<std::string> write_files;
+	std::vector<std::string> library_dirs;
+	std::string explicit_output;
+
+	for (size_t i = 1; i < pi.command.size(); ++i) {
+		const std::string &arg = pi.command[i];
+		if (arg.empty()) continue;
+
+		std::string value;
+		if (arg == "-o" && i + 1 < pi.command.size()) {
+			explicit_output = absolute_arg_path(pi.cwd, pi.command[++i]);
+			continue;
+		}
+		if (linker_joined_option_with_value(arg, "-o", value)) {
+			explicit_output = absolute_arg_path(pi.cwd, value);
+			continue;
+		}
+		if (arg == "-L" && i + 1 < pi.command.size()) {
+			library_dirs.push_back(absolute_arg_path(pi.cwd, pi.command[++i]));
+			continue;
+		}
+		if (linker_joined_option_with_value(arg, "-L", value)) {
+			library_dirs.push_back(absolute_arg_path(pi.cwd, value));
+			continue;
+		}
+		if (arg == "-l" && i + 1 < pi.command.size()) {
+			add_local_library_input(pi.cwd, library_dirs, pi.command[++i], read_files);
+			continue;
+		}
+		if (linker_joined_option_with_value(arg, "-l", value)) {
+			add_local_library_input(pi.cwd, library_dirs, value, read_files);
+			continue;
+		}
+		if ((arg == "-T" || arg == "--version-script") && i + 1 < pi.command.size()) {
+			read_files.insert(absolute_arg_path(pi.cwd, pi.command[++i]));
+			continue;
+		}
+		if (linker_joined_option_with_value(arg, "-T", value) ||
+		    linker_joined_option_with_value(arg, "--version-script=", value)) {
+			read_files.insert(absolute_arg_path(pi.cwd, value));
+			continue;
+		}
+		if ((arg == "-Map" || arg == "--Map" || arg == "--dependency-file") && i + 1 < pi.command.size()) {
+			write_files.insert(absolute_arg_path(pi.cwd, pi.command[++i]));
+			continue;
+		}
+		if (linker_joined_option_with_value(arg, "-Map=", value) ||
+		    linker_joined_option_with_value(arg, "--Map=", value) ||
+		    linker_joined_option_with_value(arg, "--dependency-file=", value)) {
+			write_files.insert(absolute_arg_path(pi.cwd, value));
+			continue;
+		}
+		if (linker_option_takes_value(arg)) {
+			if (i + 1 < pi.command.size()) ++i;
+			continue;
+		}
+		if (arg[0] == '-') continue;
+		if (is_link_input_arg(arg) || path_exists_file(absolute_arg_path(pi.cwd, arg))) {
+			read_files.insert(absolute_arg_path(pi.cwd, arg));
+		}
+	}
+
+	write_files.insert(explicit_output.empty() ? absolute_arg_path(pi.cwd, "a.out") : explicit_output);
+	pi.read_files = read_files;
+	pi.write_files = write_files;
+}
+
+static void normalize_elfedit_entry(ProcessInfo &pi) {
+	if (pi.command_kind != "elfedit" || pi.command.size() < 2) return;
+
+	std::set<std::string> read_files;
+	std::set<std::string> write_files;
+	for (size_t i = 1; i < pi.command.size(); ++i) {
+		const std::string &arg = pi.command[i];
+		if (arg.empty()) continue;
+		if (arg[0] == '-') {
+			if ((arg == "--input-mach" || arg == "--output-mach" ||
+			     arg == "--input-type" || arg == "--output-type" ||
+			     arg == "--input-osabi" || arg == "--output-osabi") &&
+			    i + 1 < pi.command.size()) {
+				++i;
+			}
+			continue;
+		}
+		const std::string file = absolute_arg_path(pi.cwd, arg);
+		read_files.insert(file);
+		write_files.insert(file);
+	}
+	pi.read_files = read_files;
+	pi.write_files = write_files;
+}
+
+static void usage(const char *argv0) {
+	std::cerr
+		<< "Usage: " << argv0 << " trace [options] -- <command> [args...]\n"
+		<< "       " << argv0 << " trace [options] <command> [args...]\n"
+		<< "\nRun a command under ptrace and write a JSON build trace.\n"
+		<< "\nOptions:\n"
+		<< "  -o, --output <path>   Write JSON to file instead of stdout.\n"
+		<< "  -a, --append          Append entries to an existing JSON array file.\n"
+		<< "      --no-environ      Do not capture environment deltas.\n"
+		<< "  -h, --help            Show this help and exit.\n"
+		<< "\nTrace format notes:\n"
+		<< "  KIND=compile          gcc/g++/clang/clang++/cc/c++ driver command.\n"
+		<< "  KIND=process          Normal process command.\n"
+		<< "  Compiler internals such as cc1/as/ld children are folded into the driver\n"
+		<< "  entry, so analyze does not split compiler commands further.\n";
+}
+
+int trace_main(int argc, char **argv) {
 	if (argc < 2) {
 		usage(argv[0]);
 		return 1;
@@ -572,15 +1275,18 @@ int main(int argc, char **argv) {
 					pi.pid = pid;
 					ensure_cwd(pi);
 					long nr = regs.orig_rax;
-					if (!st.in_syscall) {
-						// entry
-						st.in_syscall = true;
-						st.syscall_nr = nr;
-						if (nr == SYS_execve) {
-							capture_exec_info_on_entry(pi, regs);
-						} else if (nr == SYS_open || nr == SYS_openat) {
-							handle_open_entry(pi, nr, regs);
-						} else if (nr == SYS_rename || nr == SYS_renameat || nr == SYS_renameat2) {
+						if (!st.in_syscall) {
+							// entry
+							st.in_syscall = true;
+							st.syscall_nr = nr;
+							if (nr == SYS_execve) {
+								capture_exec_info_on_entry(pi, regs);
+							} else if (is_semantic_command_kind(pi.command_kind)) {
+								// Semantic commands get READ_FILES/WRITE_FILES from argv,
+								// not from their implementation syscalls.
+							} else if (nr == SYS_open || nr == SYS_openat) {
+								handle_open_entry(pi, nr, regs);
+							} else if (nr == SYS_rename || nr == SYS_renameat || nr == SYS_renameat2) {
 							handle_rename_entry(pi, nr, regs);
 						} else if (nr == SYS_close) {
 							handle_close_entry(pi, regs);
@@ -593,7 +1299,9 @@ int main(int argc, char **argv) {
 						}
 					} else {
 						// exit
-						if (st.syscall_nr == SYS_open || st.syscall_nr == SYS_openat) {
+						if (is_semantic_command_kind(pi.command_kind)) {
+							// See semantic-command entry handling above.
+						} else if (st.syscall_nr == SYS_open || st.syscall_nr == SYS_openat) {
 							handle_open_exit(pi, regs);
 						} else if (st.syscall_nr == SYS_rename || st.syscall_nr == SYS_renameat || st.syscall_nr == SYS_renameat2) {
 							handle_rename_exit(pi, regs);
@@ -629,6 +1337,14 @@ int main(int argc, char **argv) {
 						// Initialize info
 						ProcessInfo &pinfo = processes[static_cast<pid_t>(newpid)];
 						pinfo.pid = static_cast<pid_t>(newpid);
+						pinfo.parent_pid = pid;
+						auto parent_it = processes.find(pid);
+						if (parent_it != processes.end()) {
+							pinfo.group_pid = parent_it->second.group_pid;
+							if (pinfo.group_pid != -1) {
+								pinfo.command_kind = "compile-internal";
+							}
+						}
 						ensure_cwd(pinfo);
 					}
 				} else if (event == PTRACE_EVENT_EXEC) {
@@ -649,17 +1365,45 @@ int main(int argc, char **argv) {
 		}
 	}
 
+	// Collapse compiler-driver child processes (cc1/as/ld/etc.) into the driver
+	// entry. The JSON keeps the user-facing compile invocation and its full I/O.
+	for (const auto &kv : processes) {
+		const ProcessInfo &pi = kv.second;
+		if (pi.group_pid == -1 || pi.group_pid == pi.pid) continue;
+		auto root_it = processes.find(pi.group_pid);
+		if (root_it == processes.end()) continue;
+		ProcessInfo &root = root_it->second;
+		root.read_files.insert(pi.read_files.begin(), pi.read_files.end());
+		root.write_files.insert(pi.write_files.begin(), pi.write_files.end());
+	}
+
+	for (auto &kv : processes) {
+		ProcessInfo &pi = kv.second;
+		if (pi.group_pid != -1 && pi.group_pid != pi.pid) continue;
+		normalize_compile_entry(pi);
+		normalize_ar_entry(pi);
+		normalize_ranlib_entry(pi);
+		normalize_objcopy_entry(pi);
+		normalize_strip_entry(pi);
+		normalize_assemble_entry(pi);
+		normalize_link_entry(pi);
+		normalize_elfedit_entry(pi);
+	}
+
 	// Output JSON
 	std::ostringstream os;
 	os << "[\n";
 	bool first = true;
 	for (auto &kv : processes) {
 		const ProcessInfo &pi = kv.second;
+		if (pi.group_pid != -1 && pi.group_pid != pi.pid) continue;
 		if (!first) os << ",\n";
 		first = false;
 		os << "  {";
 		os << "\"EXE\":";
 		json::write_string(os, pi.exe);
+		os << ",\"KIND\":";
+		json::write_string(os, pi.command_kind);
 		os << ",\"COMMAND\":";
 		json::write_array(os, pi.command);
 		// Keep ENV field for compatibility but typically empty when diffs are used
@@ -808,5 +1552,3 @@ int main(int argc, char **argv) {
 	::close(fd);
 	return 0;
 }
-
-
