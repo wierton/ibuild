@@ -1,20 +1,48 @@
-# Build artifacts
-build/
-output/
+# Build directories and generated project files
+/build/
+/output/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
-Makefile
+/Makefile
+compile_commands.json
+Testing/
 
-# Compiled binaries
+# Test run artifacts
+test/out/
+test/**/out/
+test/**/build/
+test/**/*.json
+test/01-gcc-single/hello
+test/04-clang-if-available/hello
+test/03-cmake-app/Makefile
+
+# Object files, libraries, and executables
 *.o
+*.lo
 *.obj
+*.a
+*.la
+*.lai
+*.so
+*.so.*
+*.dylib
+*.dll
 *.exe
 *.out
-*.a
-*.so
-*.dll
-*.dylib
+*.bin
+*.elf
+*.debug
+*.stripped
+
+# Compiler/linker side outputs
+*.d
+*.dep
+*.map
+*.lst
+*.su
+*.ii
+*.i
 
 # Editor/OS files
 *.swp
@@ -25,14 +53,20 @@ Thumbs.db
 
 # Logs
 *.log
+*.tmp
+*.bak
 
 # Other
 .vscode/
 .idea/
-# Ignore generated files from tests/debug
+
+# Debug/profiling/coverage outputs
 *.dSYM/
 *.profraw
+*.profdata
 *.gcda
 *.gcno
 *.gcov
-*.json
+core
+core.*
+vgcore.*
