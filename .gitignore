@@ -1,10 +1,11 @@
 # Build directories and generated project files
 /build/
+/build-*/
+/cmake-build-*/
 /output/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
-/Makefile
 compile_commands.json
 Testing/
 

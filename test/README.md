@@ -3,8 +3,7 @@
 Build `ibuild` first:
 
 ```bash
-cmake -S .. -B ../build
-cmake --build ../build -j
+make -C ..
 ```
 
 Run examples from this directory.

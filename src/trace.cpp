@@ -11,6 +11,14 @@
 #include <limits.h>
 #include <fcntl.h>
 
+#if !defined(__linux__) || !defined(__x86_64__)
+#error "ibuild trace currently requires Linux x86_64 ptrace/syscall ABI"
+#endif
+
+#ifndef PTRACE_O_EXITKILL
+#define PTRACE_O_EXITKILL 0
+#endif
+
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -559,6 +567,24 @@ static void ensure_cwd(ProcessInfo &pi) {
 static unsigned long long now_ms() {
 	using namespace std::chrono;
 	return (unsigned long long)duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+static bool write_all(int fd, const char *data, size_t size) {
+	size_t off = 0;
+	while (off < size) {
+		ssize_t n = ::write(fd, data + off, size - off);
+		if (n < 0) {
+			if (errno == EINTR) continue;
+			return false;
+		}
+		if (n == 0) return false;
+		off += static_cast<size_t>(n);
+	}
+	return true;
+}
+
+static bool write_all(int fd, const std::string &s) {
+	return write_all(fd, s.data(), s.size());
 }
 
 static bool is_absolute_path(const std::string &p) {
@@ -1450,8 +1476,9 @@ int trace_main(int argc, char **argv) {
 			std::cout << array_str;
 			return 0;
 		}
-		ssize_t w = ::write(fd, array_str.data(), array_str.size());
-		(void)w;
+		if (!write_all(fd, array_str)) {
+			perror("write output");
+		}
 		::close(fd);
 		return 0;
 	}
@@ -1516,8 +1543,12 @@ int trace_main(int argc, char **argv) {
 			perror("lseek end");
 		}
 		const char *sep = "\n";
-		(void)::write(fd, sep, std::strlen(sep));
-		(void)::write(fd, array_str.data(), array_str.size());
+		if (!write_all(fd, sep, std::strlen(sep))) {
+			perror("write output separator");
+		}
+		if (!write_all(fd, array_str)) {
+			perror("write output append");
+		}
 		::close(fd);
 		return 0;
 	}
@@ -1548,7 +1579,9 @@ int trace_main(int argc, char **argv) {
 	if (lseek(fd, 0, SEEK_SET) == -1) {
 		perror("lseek write");
 	}
-	(void)::write(fd, merged_str.data(), merged_str.size());
+	if (!write_all(fd, merged_str)) {
+		perror("write output merge");
+	}
 	::close(fd);
 	return 0;
 }

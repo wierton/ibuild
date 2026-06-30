@@ -1,6 +1,6 @@
 # ibuild
 
-Minimal `strace -f`-like build tracer in C++14. It runs a command, follows child
+Minimal `strace -f`-like build tracer in C++11. It runs a command, follows child
 processes, records files each process reads and writes, and provides an analyzer
 for the resulting JSON.
 
@@ -21,11 +21,19 @@ for the resulting JSON.
 ## Build
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+make
 ```
 
 Resulting binary: `build/ibuild`
+
+You can override the compiler and flags in the usual Make way:
+
+```bash
+make CXX=g++ EXTRA_CXXFLAGS="-O2"
+```
+
+CMakeLists.txt is kept as an optional compatibility path, but the plain
+Makefile is the primary build entry.
 
 ## Usage
 
