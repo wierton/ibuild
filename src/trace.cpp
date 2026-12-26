@@ -357,6 +357,7 @@ struct ProcessInfo {
 	pid_t parent_pid = -1;
 	pid_t group_pid = -1; // driver responsible for child processes
 	bool generator = false;
+	bool compiler_launcher = false;
 	std::string stdin_path, stdout_path;
 	std::string exe; // resolved post-exec via /proc/pid/exe
 	std::vector<std::string> command; // argv at execve
@@ -579,6 +580,10 @@ static void update_exe_on_exec_event(ProcessInfo &pi) {
 		pi.command_kind = pi.generator ? "generator-internal" : "compile-internal";
 		return;
 	}
+	const auto launcher = tool_basename(command0);
+	pi.compiler_launcher = (launcher == "ccache" || launcher == "sccache" ||
+	                        launcher == "distcc" || launcher == "icecc") &&
+	                       pi.command.size() > 1 && is_compiler_driver_name(pi.command[1]);
 	auto generator = generator_kind(command0);
 	if (generator.empty()) generator = generator_kind(pi.exe);
 	if (!generator.empty()) {
@@ -587,9 +592,8 @@ static void update_exe_on_exec_event(ProcessInfo &pi) {
 		pi.generator = true;
 		pi.stdin_path = resolve_fd_path(pi.pid, STDIN_FILENO);
 		pi.stdout_path = resolve_fd_path(pi.pid, STDOUT_FILENO);
-	} else if (is_compiler_driver_name(pi.exe) || is_compiler_driver_name(command0)) {
+	} else if (pi.compiler_launcher || is_compiler_driver_name(pi.exe) || is_compiler_driver_name(command0)) {
 		pi.command_kind = "compile";
-		pi.group_pid = pi.pid;
 	} else if (is_ranlib_executable_name(command0) || is_ranlib_executable_name(pi.exe)) {
 		pi.command_kind = "ranlib";
 	} else if (is_ar_executable_name(pi.exe) || is_ar_executable_name(command0)) {
@@ -607,6 +611,9 @@ static void update_exe_on_exec_event(ProcessInfo &pi) {
 	} else {
 		pi.command_kind = "process";
 	}
+	// A toolchain launcher may fork the real binary under the same name.
+	// Only the outer invocation belongs in the replay recipe.
+	if (is_semantic_command_kind(pi.command_kind)) pi.group_pid = pi.pid;
 }
 
 static void ensure_cwd(ProcessInfo &pi) {
@@ -1418,7 +1425,8 @@ int trace_main(int argc, char **argv) {
 					} else {
 						// exit
 						if (is_semantic_command_kind(pi.command_kind)) {
-							if (pi.group_pid != -1 && (st.syscall_nr == SYS_open || st.syscall_nr == SYS_openat))
+							if ((pi.command_kind == "compile" || pi.command_kind == "compile-internal") &&
+							    (st.syscall_nr == SYS_open || st.syscall_nr == SYS_openat))
 								record_compiler_input(pi, st.syscall_nr, regs);
 						} else if (st.syscall_nr == SYS_open || st.syscall_nr == SYS_openat) {
 							handle_open_exit(pi, regs);
@@ -1545,6 +1553,7 @@ int trace_main(int argc, char **argv) {
 		json::write_string(os, pi.command_kind);
 		os << ",\"COMMAND\":";
 		json::write_array(os, pi.command);
+		if (pi.compiler_launcher) os << ",\"COMPILER_LAUNCHER\":true";
 		// Keep ENV field for compatibility but typically empty when diffs are used
 		os << ",\"ENV\":";
 		json::write_array(os, pi.env);

@@ -143,6 +143,56 @@ class BuildTest(unittest.TestCase):
         self.assertEqual([e["KIND"] for e in entries if e["WRITE_FILES"]],
                          ["compile", "archive", "ranlib"])
 
+    @unittest.skipUnless(shutil.which("ccache"), "needs ccache")
+    def test_compiler_cache(self):
+        (self.work / "api.h").write_text("#define X 12\n")
+        (self.work / "x.c").write_text('#include "api.h"\nint x = X;\n')
+        for run in range(2):
+            entries = self.trace("env", "-u", "CCACHE_DISABLE", "CCACHE_DIR=" + str(self.work / "cache"),
+                                 "ccache", "gcc", "-c", "x.c")
+            entry, = [e for e in entries if e["KIND"] == "compile"]
+            self.assertEqual(entry["COMMAND"][:2], ["ccache", "gcc"])
+            self.assertIn(str(self.work / "api.h"), entry["READ_FILES"])
+            self.assertEqual(entry["WRITE_FILES"], [str(self.work / "x.o")])
+            (self.work / "x.o").unlink()
+            database = json.loads(subprocess.check_output(
+                [IBUILD, "analyze", "--compile-commands", "-o", "-", "compile.json"],
+                cwd=self.work))
+            self.assertEqual(database[0]["arguments"], ["gcc", "-c", "x.c"])
+
+    def test_optional_generators(self):
+        # Each fixture uses its own output names so the generated recipes
+        # can be replayed after all outputs have been removed.
+        cases = [
+            ("moc", "object.h", "class Obj : public QObject { Q_OBJECT };\n",
+             "moc object.h -o moc.cpp", ["moc.cpp"]),
+            ("uic", "form.ui", '<ui version="4.0"><class>Form</class>'
+             '<widget class="QWidget" name="Form"/></ui>', "uic form.ui -o ui.h", ["ui.h"]),
+            ("rcc", "app.qrc", "<RCC><qresource><file>data</file></qresource></RCC>",
+             "rcc app.qrc -o qrc.cpp", ["qrc.cpp"]),
+            ("msgfmt", "fr.po", 'msgid "hello"\nmsgstr "bonjour"\n',
+             "msgfmt fr.po -o fr.mo", ["fr.mo"]),
+            ("glib-compile-resources", "demo.xml", '<gresources><gresource prefix="/demo">'
+             '<file>data</file></gresource></gresources>',
+             "glib-compile-resources demo.xml --target=demo.gresource", ["demo.gresource"]),
+            ("glib-genmarshal", "marshal.list", "VOID:INT\n",
+             "glib-genmarshal --header marshal.list > marshal.h", ["marshal.h"]),
+            ("rpcgen", "protocol.x", "struct Item { int value; };\n",
+             "rpcgen -h protocol.x -o protocol.h", ["protocol.h"]),
+            ("swig", "module.i", "%module sample\nint add(int x, int y);\n",
+             "swig -python module.i", ["sample.py", "module_wrap.c"]),
+            ("llvm-windres", "app.rc", '1 RCDATA "data"\n',
+             "llvm-windres -i app.rc -o app.res", ["app.res"]),
+        ]
+        (self.work / "data").write_text("payload")
+        for tool, name, content, command, outputs in cases:
+            with self.subTest(tool=tool):
+                if not shutil.which(tool):
+                    self.skipTest("needs " + tool)
+                (self.work / name).write_text(content)
+                kind = "windres" if tool == "llvm-windres" else tool
+                self.rebuild_generated(command, outputs, [kind])
+
     def test_generated_tool_after_clean(self):
         (self.work / "headers").mkdir()
         (self.work / "gen.c").write_text(r"""

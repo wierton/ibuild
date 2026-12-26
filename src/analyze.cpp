@@ -40,6 +40,7 @@ struct TraceElement {
 	std::string kind = "process";
 	std::string cwd;
 	std::string stdin_path, stdout_path;
+	bool compiler_launcher = false;
 	std::vector<std::string> command;
 	std::vector<std::string> environment;
 	std::vector<std::string> env_added;
@@ -71,6 +72,7 @@ static std::vector<TraceElement> read_trace(const std::string &path) {
 			element.kind = element_json["KIND"].get<std::string>();
 		}
 		element.cwd = element_json["CWD"];
+		element.compiler_launcher = element_json.value("COMPILER_LAUNCHER", false);
 		element.stdin_path = element_json.value("STDIN_FILE", "");
 		element.stdout_path = element_json.value("STDOUT_FILE", "");
 		element.command = element_json["COMMAND"].get<std::vector<std::string>>();
@@ -939,6 +941,8 @@ static void emit_compile_commands(const std::vector<TraceElement> &trace) {
 			json entry;
 			entry["directory"] = element.cwd;
 			entry["file"] = resolved_source;
+			// Keep the launcher for Make replay, but expose the driver to tooling.
+			if (element.compiler_launcher && args.size() > 1) args.erase(args.begin());
 			entry["arguments"] = args;
 			if (!output.empty()) entry["output"] = output;
 			database.push_back(entry);
