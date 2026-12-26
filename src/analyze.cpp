@@ -18,6 +18,7 @@
 #include <algorithm>
 
 #include "nlohmann/json.hpp"
+#include "compiler_args.h"
 
 using json = nlohmann::json;
 
@@ -131,23 +132,6 @@ static std::string join_path(const std::string &base, const std::string &path) {
 
 static std::string absolute_arg_path(const std::string &cwd, const std::string &arg) {
 	return join_path(cwd, arg);
-}
-
-static bool has_any_suffix(const std::string &s, const std::vector<std::string> &suffixes) {
-	for (const std::string &suffix : suffixes) {
-		if (s.size() >= suffix.size() &&
-		    s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static bool is_source_arg(const std::string &arg) {
-	static const std::vector<std::string> suffixes = {
-		".c", ".cc", ".cpp", ".cxx", ".C", ".m", ".mm", ".s", ".S"
-	};
-	return has_any_suffix(arg, suffixes);
 }
 
 static bool is_cp_command(const TraceElement &element) {
@@ -550,29 +534,21 @@ static bool is_command_empty(const std::vector<std::string> &cmd) {
 	return true;
 }
 
-static bool compiler_option_takes_value(const std::string &arg) {
-	static const std::unordered_set<std::string> opts = {
-		"-o", "-I", "-L", "-D", "-U", "-include", "-imacros", "-isystem",
-		"-iquote", "-idirafter", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
-		"-MF", "-MT", "-MQ", "-x", "-std", "-arch", "-target", "-Xlinker",
-		"-Xassembler", "-Xpreprocessor", "-Xclang", "-B", "-specs"
-	};
-	return opts.find(arg) != opts.end();
-}
-
 static std::vector<size_t> compile_source_arg_indices(const TraceElement &element) {
 	std::vector<size_t> indices;
+	bool forced = false;
 	for (size_t i = 1; i < element.command.size(); ++i) {
 		const std::string &arg = element.command[i];
 		if (arg.empty()) continue;
 		if (arg == "-o" && i + 1 < element.command.size()) { ++i; continue; }
 		if (arg.rfind("-o", 0) == 0 && arg.size() > 2) continue;
+		if (consume_language(element.command, i, forced)) continue;
 		if (compiler_option_takes_value(arg)) {
 			if (i + 1 < element.command.size()) ++i;
 			continue;
 		}
 		if (arg[0] == '-') continue;
-		if (is_source_arg(arg)) indices.push_back(i);
+		if (forced || is_source_arg(arg)) indices.push_back(i);
 	}
 	return indices;
 }

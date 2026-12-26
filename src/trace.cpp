@@ -32,6 +32,7 @@
 #include <cctype>
 #include <cstring>
 #include <chrono>
+#include "compiler_args.h"
 
 // ---------- Simple JSON writer ----------
 namespace json {
@@ -145,7 +146,7 @@ static bool ends_with(const std::string &s, const std::string &suffix) {
 
 static bool has_compiler_driver_suffix(const std::string &base) {
 	static const char *const stems[] = {
-		"gcc", "g++", "clang", "clang++", "clang-cl", "cc", "c++"
+		"gcc", "g++", "clang", "clang++", "clang-cl", "cc", "c++", "ccec", "bisheng", "icx", "icpx"
 	};
 	for (const char *stem : stems) {
 		const std::string s(stem);
@@ -665,20 +666,6 @@ static std::string absolute_arg_path(const std::string &cwd, const std::string &
 	return strip_deleted_suffix(join_path(cwd, arg));
 }
 
-static bool has_any_suffix(const std::string &s, const std::vector<std::string> &suffixes) {
-	for (const std::string &suffix : suffixes) {
-		if (ends_with(s, suffix)) return true;
-	}
-	return false;
-}
-
-static bool is_source_arg(const std::string &arg) {
-	static const std::vector<std::string> suffixes = {
-		".c", ".cc", ".cpp", ".cxx", ".C", ".m", ".mm", ".s", ".S"
-	};
-	return has_any_suffix(arg, suffixes);
-}
-
 static bool is_link_input_arg(const std::string &arg) {
 	static const std::vector<std::string> suffixes = {
 		".o", ".lo", ".a", ".so", ".dylib"
@@ -698,16 +685,6 @@ static std::string replace_suffix(const std::string &path, const std::string &su
 	if (dot != std::string::npos) base.resize(dot);
 	const std::string out = base + suffix;
 	return dir.empty() ? out : dir + "/" + out;
-}
-
-static bool gcc_option_takes_value(const std::string &arg) {
-	static const std::unordered_set<std::string> opts = {
-		"-o", "-I", "-L", "-D", "-U", "-include", "-imacros", "-isystem",
-		"-iquote", "-idirafter", "-iprefix", "-iwithprefix", "-iwithprefixbefore",
-		"-MF", "-MT", "-MQ", "-x", "-std", "-arch", "-target", "-Xlinker",
-		"-Xassembler", "-Xpreprocessor", "-Xclang", "-B", "-specs"
-	};
-	return opts.find(arg) != opts.end();
 }
 
 static bool extract_quoted_include(const std::string &line, std::string &included) {
@@ -785,6 +762,7 @@ static void normalize_compile_entry(ProcessInfo &pi) {
 	std::vector<std::string> include_dirs;
 	std::vector<std::string> library_dirs;
 
+	bool forced = false;
 	bool compile_only = false;
 	bool preprocess_only = false;
 	bool assemble_only = false;
@@ -859,7 +837,8 @@ static void normalize_compile_entry(ProcessInfo &pi) {
 			read_files.insert(absolute_arg_path(pi.cwd, arg.substr(start, arg.find(',', start) - start)));
 			continue;
 		}
-		if (gcc_option_takes_value(arg)) {
+		if (consume_language(pi.command, i, forced)) continue;
+		if (compiler_option_takes_value(arg)) {
 			if (i + 1 < pi.command.size()) ++i;
 			continue;
 		}
@@ -868,7 +847,7 @@ static void normalize_compile_entry(ProcessInfo &pi) {
 		}
 
 		const std::string abs = absolute_arg_path(pi.cwd, arg);
-		if (is_source_arg(arg)) {
+		if (forced || is_source_arg(arg)) {
 			source_files.push_back(abs);
 			read_files.insert(abs);
 		} else if (is_link_input_arg(arg)) {

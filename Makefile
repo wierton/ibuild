@@ -24,11 +24,11 @@ $(BUILD_DIR)/main.o: src/main.cpp
 	mkdir -p $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c src/main.cpp -o $(BUILD_DIR)/main.o
 
-$(BUILD_DIR)/trace.o: src/trace.cpp
+$(BUILD_DIR)/trace.o: src/trace.cpp src/compiler_args.h
 	mkdir -p $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c src/trace.cpp -o $(BUILD_DIR)/trace.o
 
-$(BUILD_DIR)/analyze.o: src/analyze.cpp
+$(BUILD_DIR)/analyze.o: src/analyze.cpp src/compiler_args.h
 	mkdir -p $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c src/analyze.cpp -o $(BUILD_DIR)/analyze.o
 

@@ -193,6 +193,15 @@ class BuildTest(unittest.TestCase):
                 kind = "windres" if tool == "llvm-windres" else tool
                 self.rebuild_generated(command, outputs, [kind])
 
+    def test_language_switch(self):
+        (self.work / "code.h").write_text("int answer = 42;")
+        entries = self.trace("gcc", "-x", "c", "-c", "code.h", "-o", "code.o")
+        self.assertIn(str(self.work / "code.h"), entries[0]["READ_FILES"])
+        database = json.loads(subprocess.check_output(
+            [IBUILD, "analyze", "--compile-commands", "-o", "-", "compile.json"],
+            cwd=self.work))
+        self.assertEqual([e["file"] for e in database], [str(self.work / "code.h")])
+
     def test_generated_tool_after_clean(self):
         (self.work / "headers").mkdir()
         (self.work / "gen.c").write_text(r"""
