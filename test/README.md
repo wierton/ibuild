@@ -6,6 +6,11 @@ Build `ibuild` first:
 make -C ..
 ```
 
+Run `make -C .. check` for the automated regression suite. It needs Python 3,
+GCC, GNU Make, ar and ranlib. Use a checkout outside `/tmp` because analysis
+filters temporary compiler artifacts under that directory. The suite creates
+and removes its own working directories.
+
 Run examples from this directory.
 Plain `ibuild trace ...` writes `compile.json`; the examples below use `-o`
 so each test keeps its trace under `out/`.

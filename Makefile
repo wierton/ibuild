@@ -9,9 +9,12 @@ LDLIBS = $(EXTRA_LDLIBS)
 
 OBJS = $(BUILD_DIR)/main.o $(BUILD_DIR)/trace.o $(BUILD_DIR)/analyze.o
 
-.PHONY: all clean install
+.PHONY: all check clean install
 
 all: $(TARGET)
+
+check: $(TARGET)
+	python3 test/regression.py
 
 $(TARGET): $(OBJS)
 	mkdir -p $(BUILD_DIR)
