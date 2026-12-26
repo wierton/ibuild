@@ -39,6 +39,7 @@ struct TraceElement {
 	std::string executable;
 	std::string kind = "process";
 	std::string cwd;
+	std::string stdin_path, stdout_path;
 	std::vector<std::string> command;
 	std::vector<std::string> environment;
 	std::vector<std::string> env_added;
@@ -70,6 +71,8 @@ static std::vector<TraceElement> read_trace(const std::string &path) {
 			element.kind = element_json["KIND"].get<std::string>();
 		}
 		element.cwd = element_json["CWD"];
+		element.stdin_path = element_json.value("STDIN_FILE", "");
+		element.stdout_path = element_json.value("STDOUT_FILE", "");
 		element.command = element_json["COMMAND"].get<std::vector<std::string>>();
 		element.environment = element_json["ENV"].get<std::vector<std::string>>();
 		// Optional fields for extended trace data
@@ -896,6 +899,10 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 					std::cout << " " << recipe_arg(w);
 				}
 			}
+			if (!element->stdin_path.empty())
+				std::cout << " < " << recipe_arg(element->stdin_path);
+			if (!element->stdout_path.empty())
+				std::cout << " > " << recipe_arg(element->stdout_path);
 			std::cout << "\n";
 		}
 		std::cout << "\n";

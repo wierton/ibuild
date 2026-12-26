@@ -1,6 +1,7 @@
 """Exercise the built tracer with real processes, outside filtered /tmp."""
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -71,6 +72,76 @@ class BuildTest(unittest.TestCase):
                        check=True, stdout=subprocess.PIPE, timeout=20)
         self.assertEqual(subprocess.check_output(["ar", "t", archive]), b"one file.o\n")
         self.assertIn(b"cost $5", archive.read_bytes())
+
+    def rebuild_generated(self, command, outputs, kinds):
+        entries = self.trace("sh", "-ec", command)
+        generators = [e for e in entries if e["WRITE_FILES"]]
+        self.assertEqual([e["KIND"] for e in generators], kinds)
+        targets = [self.work / f for f in outputs]
+        args = [arg for target in targets for arg in ["-T", target]]
+        recipe = subprocess.check_output([IBUILD, "analyze", *args, "compile.json"],
+                                         cwd=self.work)
+        self.assertNotIn(b"touch ", recipe)
+        for f in targets:
+            f.unlink()
+        subprocess.run(["make", "-j2", "-f", "-", *targets], cwd=self.work, input=recipe,
+                       check=True, stdout=subprocess.PIPE, timeout=30)
+        for f in targets:
+            self.assertGreater(f.stat().st_size, 0, f)
+        return generators
+
+    @unittest.skipUnless(shutil.which("flex") and shutil.which("bison"), "needs flex and bison")
+    def test_parser_and_scanner(self):
+        (self.work / "parse.y").write_text(
+            "%{\nint yylex(void); void yyerror(const char *s) {}\n%}\n"
+            "%token WORD\n%%\ninput: WORD ;\n%%\nint main(void) {return yyparse();}\n")
+        (self.work / "scan.l").write_text(
+            '%option noyywrap\n%{\n#include "parse.h"\n%}\n%%\nok return WORD;\n%%\n')
+        self.rebuild_generated(
+            "bison -v --defines=parse.h -o parse.c parse.y; "
+            "flex --header-file=scan.h -o scan.c scan.l; gcc parse.c scan.c -o parser",
+            ["parse.c", "parse.h", "parse.output", "scan.c", "scan.h", "parser"],
+            ["bison", "flex", "compile"])
+        subprocess.run([self.work / "parser"], input=b"ok", check=True, timeout=5)
+
+    @unittest.skipUnless(shutil.which("lex") and shutil.which("yacc"), "needs lex and yacc")
+    def test_lex_yacc_defaults(self):
+        (self.work / "p.y").write_text("%%\nstart: 'a' ;\n")
+        (self.work / "s.l").write_text("%%\na return 1;\n%%\n")
+        self.rebuild_generated("lex s.l; yacc -d p.y",
+                               ["lex.yy.c", "y.tab.c", "y.tab.h"], ["flex", "bison"])
+
+    @unittest.skipUnless(shutil.which("m4"), "needs m4")
+    def test_redirected_generator(self):
+        (self.work / "text").write_text("HELLO\n")
+        self.rebuild_generated("m4 -DHELLO=world < text > 'out file'", ["out file"], ["m4"])
+        self.assertEqual((self.work / "out file").read_text(), "world\n")
+
+    @unittest.skipUnless(shutil.which("protoc"), "needs protoc")
+    def test_protobuf_import(self):
+        (self.work / "types.proto").write_text('syntax = "proto3"; message Item {}')
+        (self.work / "app.proto").write_text(
+            'syntax = "proto3"; import "types.proto"; message Box {Item x = 1;}')
+        entries = self.rebuild_generated("protoc --cpp_out=. app.proto",
+                               ["app.pb.cc", "app.pb.h"], ["protoc"])
+        self.assertIn(str(self.work / "types.proto"), entries[0]["READ_FILES"])
+
+    @unittest.skipUnless(shutil.which("re2c"), "needs re2c")
+    def test_re2c(self):
+        (self.work / "x.re").write_text('int x;\n')
+        self.rebuild_generated("re2c -o scan.c x.re", ["scan.c"], ["re2c"])
+
+    @unittest.skipUnless(shutil.which("gperf"), "needs gperf")
+    def test_gperf(self):
+        (self.work / "words").write_text("alpha\nbeta\ngamma\n")
+        self.rebuild_generated("gperf words > hash.c", ["hash.c"], ["gperf"])
+
+    @unittest.skipUnless(shutil.which("llvm-ar") and shutil.which("llvm-ranlib"), "needs LLVM")
+    def test_llvm_aliases(self):
+        (self.work / "x.c").write_text("int x;")
+        entries = self.trace("sh", "-ec", "gcc -c x.c; llvm-ar qc lib.a x.o; llvm-ranlib lib.a")
+        self.assertEqual([e["KIND"] for e in entries if e["WRITE_FILES"]],
+                         ["compile", "archive", "ranlib"])
 
     def test_generated_tool_after_clean(self):
         (self.work / "headers").mkdir()

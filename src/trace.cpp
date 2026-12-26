@@ -173,8 +173,30 @@ static bool is_compiler_driver_name(const std::string &name) {
 	return false;
 }
 
+static std::string tool_basename(const std::string &exe) {
+	std::string base = basename_of(exe);
+	const auto dash = base.rfind('-');
+	if (dash != std::string::npos && is_version_suffix(base.substr(dash + 1)))
+		base.resize(dash);
+	return base;
+}
+
+// Generators have output options, grammar directives and defaults that can
+// interact. Attribute observed files (including helper I/O) to the driver.
+static std::string generator_kind(const std::string &name) {
+	const auto base = tool_basename(name);
+	if (base == "flex" || base == "flex++" || base == "lex") return "flex";
+	if (base == "bison" || base == "yacc" || base == "byacc") return "bison";
+	if (base == "windres" || ends_with(base, "-windres")) return "windres";
+	static const std::set<std::string> tools = {
+		"m4", "re2c", "gperf", "protoc", "swig", "moc", "uic", "rcc",
+		"glib-compile-resources", "glib-genmarshal", "msgfmt", "rpcgen"
+	};
+	return tools.count(base) ? base : std::string();
+}
+
 static bool executable_basename_is(const std::string &exe, const std::string &name) {
-	const std::string base = basename_of(exe);
+	const std::string base = tool_basename(exe);
 	return base == name || ends_with(base, "-" + name);
 }
 
@@ -199,7 +221,7 @@ static bool is_as_executable_name(const std::string &exe) {
 }
 
 static bool is_ld_executable_name(const std::string &exe) {
-	const std::string base = basename_of(exe);
+	const std::string base = tool_basename(exe);
 	return executable_basename_is(exe, "ld") ||
 	       base == "ld.bfd" || ends_with(base, "-ld.bfd") ||
 	       base == "ld.gold" || ends_with(base, "-ld.gold") ||
@@ -333,7 +355,9 @@ static std::vector<std::string> read_string_array_from_tracee(pid_t pid, unsigne
 struct ProcessInfo {
 	pid_t pid = -1;
 	pid_t parent_pid = -1;
-	pid_t group_pid = -1; // compiler driver pid when collapsed into a compile command
+	pid_t group_pid = -1; // driver responsible for child processes
+	bool generator = false;
+	std::string stdin_path, stdout_path;
 	std::string exe; // resolved post-exec via /proc/pid/exe
 	std::vector<std::string> command; // argv at execve
 	std::vector<std::string> env; // envp at execve (kept for compatibility; typically empty when diffs enabled)
@@ -431,6 +455,7 @@ static void record_fd_rw(ProcessInfo &pi, int fd, bool is_write) {
 	}
 	if (path.empty() || !path_looks_file(path)) return;
 	if (should_ignore_path(path)) return;
+	if (pi.generator && fd == STDERR_FILENO && is_write) return;
 	if (is_write) {
 		pi.write_files.insert(path);
 	} else {
@@ -551,18 +576,28 @@ static void update_exe_on_exec_event(ProcessInfo &pi) {
 	if (pi.cwd.empty()) pi.cwd = get_cwd_of(pi.pid);
 	const std::string command0 = pi.command.empty() ? std::string() : pi.command[0];
 	if (pi.group_pid != -1 && pi.group_pid != pi.pid) {
-		pi.command_kind = "compile-internal";
+		pi.command_kind = pi.generator ? "generator-internal" : "compile-internal";
+		return;
+	}
+	auto generator = generator_kind(command0);
+	if (generator.empty()) generator = generator_kind(pi.exe);
+	if (!generator.empty()) {
+		pi.command_kind = generator;
+		pi.group_pid = pi.pid;
+		pi.generator = true;
+		pi.stdin_path = resolve_fd_path(pi.pid, STDIN_FILENO);
+		pi.stdout_path = resolve_fd_path(pi.pid, STDOUT_FILENO);
 	} else if (is_compiler_driver_name(pi.exe) || is_compiler_driver_name(command0)) {
 		pi.command_kind = "compile";
 		pi.group_pid = pi.pid;
+	} else if (is_ranlib_executable_name(command0) || is_ranlib_executable_name(pi.exe)) {
+		pi.command_kind = "ranlib";
 	} else if (is_ar_executable_name(pi.exe) || is_ar_executable_name(command0)) {
 		pi.command_kind = "archive";
-	} else if (is_ranlib_executable_name(pi.exe) || is_ranlib_executable_name(command0)) {
-		pi.command_kind = "ranlib";
+	} else if (is_strip_executable_name(command0) || is_strip_executable_name(pi.exe)) {
+		pi.command_kind = "strip";
 	} else if (is_objcopy_executable_name(pi.exe) || is_objcopy_executable_name(command0)) {
 		pi.command_kind = "objcopy";
-	} else if (is_strip_executable_name(pi.exe) || is_strip_executable_name(command0)) {
-		pi.command_kind = "strip";
 	} else if (is_as_executable_name(pi.exe) || is_as_executable_name(command0)) {
 		pi.command_kind = "assemble";
 	} else if (is_ld_executable_name(pi.exe) || is_ld_executable_name(command0)) {
@@ -1419,7 +1454,8 @@ int trace_main(int argc, char **argv) {
 						if (parent_it != processes.end()) {
 							pinfo.group_pid = parent_it->second.group_pid;
 							if (pinfo.group_pid != -1) {
-								pinfo.command_kind = "compile-internal";
+								pinfo.generator = parent_it->second.generator;
+								pinfo.command_kind = pinfo.generator ? "generator-internal" : "compile-internal";
 							}
 						}
 						ensure_cwd(pinfo);
@@ -1460,7 +1496,7 @@ int trace_main(int argc, char **argv) {
 		if (parent != processes.end()) pi.group_pid = parent->first;
 	}
 
-	// Collapse compiler-driver child processes (cc1/as/ld/etc.) into the driver
+	// Collapse compiler and generator helpers into their driver.
 	// entry. The JSON keeps the user-facing compile invocation and its full I/O.
 	for (const auto &kv : processes) {
 		const ProcessInfo &pi = kv.second;
@@ -1522,6 +1558,14 @@ int trace_main(int argc, char **argv) {
 		}
 		os << ",\"CWD\":";
 		json::write_string(os, pi.cwd);
+		if (pi.generator && pi.read_files.count(pi.stdin_path)) {
+			os << ",\"STDIN_FILE\":";
+			json::write_string(os, pi.stdin_path);
+		}
+		if (pi.generator && pi.write_files.count(pi.stdout_path)) {
+			os << ",\"STDOUT_FILE\":";
+			json::write_string(os, pi.stdout_path);
+		}
 		os << ",\"EXEC_TS\":";
 		os << pi.exec_ts_ms;
 		os << ",\"READ_FILES\":";
