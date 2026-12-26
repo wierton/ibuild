@@ -2,18 +2,19 @@
 #include <string>
 #include <vector>
 
-int trace_main(int argc, char **argv);
-int analyze_main(int argc, char **argv);
+#include "trace.h"
 
 static void usage(const char *argv0) {
 	std::cerr
 		<< "Usage: " << argv0 << " <subcommand> [options]\n"
+		<< "       " << argv0 << " -o <Makefile> [--] <command> [args...]\n"
 		<< "\nSubcommands:\n"
 		<< "  trace      Run a command and write a JSON build trace.\n"
 		<< "  analyze    Analyze a JSON trace produced by `ibuild trace`.\n"
 		<< "\nGlobal options:\n"
 		<< "  -h, --help Show this help and exit.\n"
 		<< "\nExamples:\n"
+		<< "  " << argv0 << " -o build.mk make -j4\n"
 		<< "  " << argv0 << " trace -- cmake --build build -j\n"
 		<< "  " << argv0 << " analyze\n"
 		<< "  " << argv0 << " analyze --show-summary\n"
@@ -41,6 +42,15 @@ int main(int argc, char **argv) {
 	if (subcommand == "-h" || subcommand == "--help") {
 		usage(argv[0]);
 		return 0;
+	}
+	if (subcommand == "-o" || subcommand == "--output") {
+		int first = 3;
+		if (first < argc && std::string(argv[first]) == "--") ++first;
+		if (first >= argc || !argv[2][0]) {
+			usage(argv[0]);
+			return 1;
+		}
+		return trace_make(argv + first, argv[2]);
 	}
 	if (subcommand == "trace") {
 		return dispatch_subcommand(argc, argv, trace_main);

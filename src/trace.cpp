@@ -33,6 +33,7 @@
 #include <cstring>
 #include <chrono>
 #include "compiler_args.h"
+#include "trace.h"
 
 // ---------- Simple JSON writer ----------
 namespace json {
@@ -1245,6 +1246,14 @@ static void usage(const char *argv0) {
 		<< "  entry, so analyze does not split compiler commands further.\n";
 }
 
+static int run_trace(char **command, const std::string &out_path, bool append_mode,
+                     bool direct_make);
+
+int trace_make(char **argv, const std::string &output) {
+	g_include_environ = false;
+	return run_trace(argv, output, false, true);
+}
+
 int trace_main(int argc, char **argv) {
 	if (argc < 2) {
 		usage(argv[0]);
@@ -1288,6 +1297,11 @@ int trace_main(int argc, char **argv) {
 	for (int i = idx; i < argc; ++i) cmd_argv.push_back(argv[i]);
 	cmd_argv.push_back(nullptr);
 
+	return run_trace(cmd_argv.data(), out_path, append_mode, false);
+}
+
+static int run_trace(char **command, const std::string &out_path, bool append_mode,
+                     bool direct_make) {
 	pid_t child = fork();
 	if (child == -1) {
 		perror("fork");
@@ -1299,7 +1313,9 @@ int trace_main(int argc, char **argv) {
 			_exit(1);
 		}
 		kill(getpid(), SIGSTOP);
-		execvp(cmd_argv[0], cmd_argv.data());
+		if (direct_make && out_path == "-" && dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
+			_exit(1);
+		execvp(command[0], command);
 		perror("execvp");
 		_exit(1);
 	}
@@ -1508,10 +1524,6 @@ int trace_main(int argc, char **argv) {
 		normalize_elfedit_entry(pi);
 	}
 
-	// Output JSON
-	std::ostringstream os;
-	os << "[\n";
-	bool first = true;
 	// Preserve execution order even for events sharing a millisecond.
 	std::vector<const ProcessInfo *> ordered;
 	for (const auto &kv : processes) {
@@ -1521,6 +1533,30 @@ int trace_main(int argc, char **argv) {
 	std::sort(ordered.begin(), ordered.end(), [](const ProcessInfo *a, const ProcessInfo *b) {
 		return a->exec_order < b->exec_order;
 	});
+	if (direct_make) {
+		if (command_status != 0) return command_status;
+		std::vector<TraceElement> trace;
+		trace.reserve(ordered.size());
+		for (const auto *pi : ordered) {
+			TraceElement e;
+			e.executable = pi->exe;
+			e.kind = pi->command_kind;
+			e.command = pi->command;
+			e.cwd = pi->cwd;
+			e.compiler_launcher = pi->compiler_launcher;
+			e.exec_ts_ms = pi->exec_ts_ms;
+			e.readfiles.assign(pi->read_files.begin(), pi->read_files.end());
+			e.writefiles.assign(pi->write_files.begin(), pi->write_files.end());
+			if (pi->generator && pi->read_files.count(pi->stdin_path)) e.stdin_path = pi->stdin_path;
+			if (pi->generator && pi->write_files.count(pi->stdout_path)) e.stdout_path = pi->stdout_path;
+			trace.push_back(std::move(e));
+		}
+		return write_make(trace, out_path);
+	}
+
+	std::ostringstream os;
+	os << "[\n";
+	bool first = true;
 	for (const auto *entry : ordered) {
 		const ProcessInfo &pi = *entry;
 		if (!first) os << ",\n";

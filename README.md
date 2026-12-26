@@ -38,12 +38,27 @@ Makefile is the primary build entry.
 ## Usage
 
 ```bash
-./build/ibuild <subcommand> [options]
+./build/ibuild -o <Makefile> [--] <command> [args...]
 ./build/ibuild trace [-o output.json] -- <command> [args...]
 ./build/ibuild analyze [options] [trace.json]
 ```
 
-Examples:
+Run a clean build to capture all the commands needed for a later rebuild.
+The shortcut passes the trace to the analyzer in memory. It leaves
+`compile.json` untouched. A failing command returns its own exit status and
+leaves the previous Makefile intact. Use `-o -` to send Make rules to stdout
+and build messages to stderr.
+
+```bash
+# From a configured project directory outside /tmp
+make clean
+ibuild -o x.mk make -j4
+make clean
+make -f x.mk "$PWD/build/app"
+```
+
+Use the two subcommands below to retain a trace for multiple analyses or
+to select a target with `-T`.
 
 ```bash
 # Trace to compile.json

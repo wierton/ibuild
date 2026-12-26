@@ -19,6 +19,7 @@
 
 #include "nlohmann/json.hpp"
 #include "compiler_args.h"
+#include "trace.h"
 
 using json = nlohmann::json;
 
@@ -35,22 +36,6 @@ std::string deps_mode = "all";
 std::string out_path;
 std::string trace_path;
 }
-
-struct TraceElement {
-	std::string executable;
-	std::string kind = "process";
-	std::string cwd;
-	std::string stdin_path, stdout_path;
-	bool compiler_launcher = false;
-	std::vector<std::string> command;
-	std::vector<std::string> environment;
-	std::vector<std::string> env_added;
-	std::vector<std::string> env_removed;
-	std::vector<std::string> env_changed;
-	std::vector<std::string> readfiles;
-	std::vector<std::string> writefiles;
-	unsigned long long exec_ts_ms = 0;
-};
 
 struct CopySourceMap {
 	std::unordered_map<std::string, std::string> files;
@@ -928,11 +913,7 @@ static void emit_compile_commands(const std::vector<TraceElement> &trace) {
 	std::cout << database.dump(2) << "\n";
 }
 
-int analyze_main(int argc, char **argv) {
-	if (!parse_options(argc, argv))
-	  return 0;
-
-	std::vector<TraceElement> trace = read_trace(opt::trace_path);
+static int write_analysis(const std::vector<TraceElement> &trace) {
 	if (!opt::show_execs && !opt::show_tops && !opt::show_summary &&
 	    !opt::emit_compile_commands && !opt::emit_make) {
 		opt::emit_make = true;
@@ -958,6 +939,26 @@ int analyze_main(int argc, char **argv) {
 	if (opt::show_summary) show_summary(trace);
 	if (opt::emit_compile_commands) emit_compile_commands(trace);
 	if (opt::emit_make) emit_make(trace);
+	std::cout.flush();
+	const bool failed = !std::cout;
 	if (old_cout) std::cout.rdbuf(old_cout);
+	if (failed) {
+		std::cerr << "Error writing " << opt::out_path << "\n";
+		return 1;
+	}
 	return 0;
+}
+
+int write_make(const std::vector<TraceElement> &trace, const std::string &output) {
+	opt::out_path = output;
+	opt::emit_make = true;
+	return write_analysis(trace);
+}
+
+int analyze_main(int argc, char **argv) {
+	if (!parse_options(argc, argv))
+	  return 0;
+
+	std::vector<TraceElement> trace = read_trace(opt::trace_path);
+	return write_analysis(trace);
 }

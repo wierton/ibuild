@@ -23,6 +23,34 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stderr)
         return json.loads((self.work / "compile.json").read_text())
 
+    def test_direct_make(self):
+        (self.work / "x.c").write_text("int x;")
+        command = ["gcc", "-c", "x.c", "-o", "one file.o"]
+        out = self.work / "one step.mk"
+        subprocess.run([IBUILD, "-o", out, *command], cwd=self.work, check=True)
+        self.assertFalse((self.work / "compile.json").exists())
+        self.trace(*command)
+        separate = subprocess.check_output([IBUILD, "analyze", "compile.json"], cwd=self.work)
+        self.assertEqual(out.read_bytes(), separate)
+        target = self.work / "one file.o"
+        target.unlink()
+        subprocess.run(["make", "-f", out, target], cwd=self.work, check=True,
+                       stdout=subprocess.PIPE)
+        self.assertTrue(target.is_file())
+        failure = subprocess.run([IBUILD, "--output", out, "--", "sh", "-c", "exit 37"],
+                                 cwd=self.work)
+        self.assertEqual(failure.returncode, 37)
+        self.assertEqual(out.read_bytes(), separate)
+
+    def test_direct_stdout(self):
+        (self.work / "x.c").write_text("int x;")
+        result = subprocess.run([IBUILD, "-o", "-", "--", "sh", "-c",
+                                 "echo progress; gcc -c x.c"], cwd=self.work,
+                                check=True, capture_output=True)
+        self.assertIn(b"progress", result.stderr)
+        self.assertNotIn(b"progress", result.stdout)
+        self.assertIn(b"x.o:", result.stdout)
+
     def test_compiler_headers(self):
         (self.work / "forced.h").write_text('#include "nested.h"\n')
         (self.work / "nested.h").write_text('#define ENABLED 1\n')
