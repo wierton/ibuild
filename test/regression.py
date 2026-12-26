@@ -72,6 +72,18 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(subprocess.check_output(["ar", "t", archive]), b"one file.o\n")
         self.assertIn(b"cost $5", archive.read_bytes())
 
+    def test_temporary_preprocessing(self):
+        (self.work / "x.c").write_text("int x;")
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+            self.trace("gcc", "-E", "x.c", "-o", str(Path(temp) / "x.i"))
+            self.trace("gcc", "-c", "x.c", append=True)
+            self.trace("gcc", "-E", "x.c", "-o", "saved.i", append=True)
+            subprocess.check_call(
+                [IBUILD, "analyze", "--compile-commands", "-o", "db.json", "compile.json"],
+                cwd=self.work)
+            entries = json.loads((self.work / "db.json").read_text())
+            self.assertEqual([Path(e["output"]).name for e in entries], ["x.o", "saved.i"])
+
     def test_exit_status(self):
         self.trace("sh", "-c", "exit 37", status=37)
         self.trace("sh", "-c", "kill -TERM $$", status=143, append=True)

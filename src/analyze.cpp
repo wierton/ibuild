@@ -888,6 +888,12 @@ static void emit_compile_commands(const std::vector<TraceElement> &trace) {
 		if (isCMakeProbeInvocation(element)) continue;
 		if (element.command.empty()) continue;
 
+		const std::string output = first_compile_output(element);
+		// Preprocessors launched by compiler caches can write only temporary files.
+		if (output.empty() && !element.writefiles.empty() &&
+		    std::find(element.command.begin(), element.command.end(), "-E") != element.command.end())
+			continue;
+
 		const std::vector<size_t> source_indices = compile_source_arg_indices(element);
 		if (source_indices.empty()) continue;
 
@@ -904,7 +910,6 @@ static void emit_compile_commands(const std::vector<TraceElement> &trace) {
 			entry["directory"] = element.cwd;
 			entry["file"] = resolved_source;
 			entry["arguments"] = args;
-			const std::string output = first_compile_output(element);
 			if (!output.empty()) entry["output"] = output;
 			database.push_back(entry);
 		}
