@@ -22,6 +22,36 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stderr)
         return json.loads((self.work / "compile.json").read_text())
 
+    def test_compiler_headers(self):
+        (self.work / "forced.h").write_text('#include "nested.h"\n')
+        (self.work / "nested.h").write_text('#define ENABLED 1\n')
+        (self.work / "active.h").write_text('#define VALUE 42\n')
+        (self.work / "unused.h").touch()
+        (self.work / "main.c").write_text(
+            '#if ENABLED\n#include <active.h>\n#else\n#include "unused.h"\n#endif\nint x = VALUE;\n')
+        entries = self.trace("gcc", "-include", "forced.h", "-I.", "-c", "main.c")
+        entry, = [e for e in entries if e["KIND"] == "compile"]
+        self.assertEqual({Path(f).name for f in entry["READ_FILES"]},
+                         {"main.c", "active.h", "forced.h", "nested.h"})
+
+    def test_parallel_compilers(self):
+        (self.work / "nested.h").touch()
+        (self.work / "forced.h").write_text('#include "nested.h"\n')
+        (self.work / "main.c").write_text('int x;\n')
+        entries = self.trace("sh", "-c", "for i in 1 2 3 4 5 6 7 8; do "
+                             'gcc -include forced.h -c main.c -o "$i.o" & done; wait')
+        compiles = [e for e in entries if e["KIND"] == "compile"]
+        self.assertEqual(len(compiles), 8)
+        for entry in compiles:
+            self.assertIn(str(self.work / "nested.h"), entry["READ_FILES"])
+
+    def test_linker_script(self):
+        (self.work / "exports.map").write_text("{ global: x; local: *; };")
+        (self.work / "x.c").write_text("int x;")
+        entries = self.trace("gcc", "-shared", "-Wl,--version-script,exports.map",
+                             "x.c", "-o", "libx.so")
+        self.assertTrue(any(str(self.work / "exports.map") in e["READ_FILES"] for e in entries))
+
     def test_exit_status(self):
         self.trace("sh", "-c", "exit 37", status=37)
         self.trace("sh", "-c", "kill -TERM $$", status=143, append=True)

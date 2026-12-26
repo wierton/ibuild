@@ -703,6 +703,23 @@ static void collect_local_includes(const std::string &path,
 	}
 }
 
+// The compiler decides which conditional, forced and macro-generated
+// includes are active. Clang can mmap them without issuing a read syscall.
+static void record_compiler_input(ProcessInfo &pi, long nr, const user_regs_struct &regs) {
+	const long fd = static_cast<long>(regs.rax);
+	const auto flags = nr == SYS_open ? arg_reg_2(regs) : arg_reg_3(regs);
+	if (fd < 0 || (flags & O_ACCMODE) != O_RDONLY || (flags & O_DIRECTORY)) return;
+	const std::string path = resolve_fd_path(pi.pid, static_cast<int>(fd));
+	if (path.empty() || path[0] != '/' || path.rfind("/usr/", 0) == 0 ||
+	    path.rfind("/lib/", 0) == 0 || path.rfind("/lib64/", 0) == 0) return;
+	static const std::vector<std::string> headers = {
+		".h", ".hh", ".hpp", ".hxx", ".H", ".inc", ".inl", ".ipp", ".tcc", ".def"
+	};
+	if ((is_source_arg(path) || has_any_suffix(path, headers) ||
+	     basename_of(path).find('.') == std::string::npos) && !should_ignore_path(path))
+		pi.read_files.insert(path);
+}
+
 static void normalize_compile_entry(ProcessInfo &pi) {
 	if (pi.command_kind != "compile" || pi.command.empty()) return;
 
@@ -780,6 +797,12 @@ static void normalize_compile_entry(ProcessInfo &pi) {
 			continue;
 		}
 
+		if (arg.rfind("-Wl,--version-script,", 0) == 0 ||
+		    arg.rfind("-Wl,--version-script=", 0) == 0) {
+			const size_t start = sizeof("-Wl,--version-script,") - 1;
+			read_files.insert(absolute_arg_path(pi.cwd, arg.substr(start, arg.find(',', start) - start)));
+			continue;
+		}
 		if (gcc_option_takes_value(arg)) {
 			if (i + 1 < pi.command.size()) ++i;
 			continue;
@@ -797,9 +820,17 @@ static void normalize_compile_entry(ProcessInfo &pi) {
 		}
 	}
 
-	for (const std::string &src : source_files) {
+	if (!source_files.empty()) {
 		std::set<std::string> visited;
-		collect_local_includes(src, include_dirs, read_files, visited);
+		for (const auto &src : source_files) {
+			if (!pi.read_files.count(src))
+				collect_local_includes(src, include_dirs, read_files, visited);
+		}
+		for (const auto &path : pi.read_files) {
+			// GCC's temporary assembler input is not a project dependency.
+			if (ends_with(path, ".s") || ends_with(path, ".S")) continue;
+			read_files.insert(path);
+		}
 	}
 
 	if (!explicit_output.empty()) {
@@ -1274,6 +1305,7 @@ int trace_main(int argc, char **argv) {
 	int command_status = 1;
 	std::set<pid_t> live;
 	live.insert(child);
+	std::set<pid_t> early_stops, newborn;
 
 	while (!live.empty()) {
 		pid_t pid = waitpid(-1, &status, __WALL);
@@ -1294,6 +1326,13 @@ int trace_main(int argc, char **argv) {
 
 		if (WIFSTOPPED(status)) {
 			int sig = WSTOPSIG(status);
+			// A fork event and the child's initial stop can arrive in either order.
+			// Resume only after group membership is known and both stops arrived.
+			if (sig == SIGSTOP && !live.count(pid)) {
+				early_stops.insert(pid);
+				continue;
+			}
+			if (sig == SIGSTOP && newborn.erase(pid)) sig = 0;
 			if (sig == (SIGTRAP | 0x80)) {
 				// syscall-stop
 				user_regs_struct regs;
@@ -1312,8 +1351,7 @@ int trace_main(int argc, char **argv) {
 							if (nr == SYS_execve) {
 								capture_exec_info_on_entry(pi, regs);
 							} else if (is_semantic_command_kind(pi.command_kind)) {
-								// Semantic commands get READ_FILES/WRITE_FILES from argv,
-								// not from their implementation syscalls.
+								// Compiler inputs are recorded on successful open, outputs from argv.
 							} else if (nr == SYS_open || nr == SYS_openat) {
 								handle_open_entry(pi, nr, regs);
 							} else if (nr == SYS_rename || nr == SYS_renameat || nr == SYS_renameat2) {
@@ -1330,7 +1368,8 @@ int trace_main(int argc, char **argv) {
 					} else {
 						// exit
 						if (is_semantic_command_kind(pi.command_kind)) {
-							// See semantic-command entry handling above.
+							if (pi.group_pid != -1 && (st.syscall_nr == SYS_open || st.syscall_nr == SYS_openat))
+								record_compiler_input(pi, st.syscall_nr, regs);
 						} else if (st.syscall_nr == SYS_open || st.syscall_nr == SYS_openat) {
 							handle_open_exit(pi, regs);
 						} else if (st.syscall_nr == SYS_rename || st.syscall_nr == SYS_renameat || st.syscall_nr == SYS_renameat2) {
@@ -1357,13 +1396,6 @@ int trace_main(int argc, char **argv) {
 						perror("PTRACE_GETEVENTMSG");
 					} else {
 						live.insert(static_cast<pid_t>(newpid));
-						// Ensure options are applied to the new tracee as well
-						// if (ptrace(PTRACE_SETOPTIONS, static_cast<pid_t>(newpid), nullptr, options) == -1) {
-						// 	perror("PTRACE_SETOPTIONS(child)");
-						// }
-						if (ptrace(PTRACE_SYSCALL, static_cast<pid_t>(newpid), nullptr, nullptr) == -1) {
-							// child might not be in a ptrace-stop yet; ignore
-						}
 						// Initialize info
 						ProcessInfo &pinfo = processes[static_cast<pid_t>(newpid)];
 						pinfo.pid = static_cast<pid_t>(newpid);
@@ -1376,6 +1408,12 @@ int trace_main(int argc, char **argv) {
 							}
 						}
 						ensure_cwd(pinfo);
+						if (early_stops.erase(pinfo.pid)) {
+							if (ptrace(PTRACE_SYSCALL, pinfo.pid, nullptr, nullptr) == -1)
+								perror("PTRACE_SYSCALL child");
+						} else {
+							newborn.insert(pinfo.pid);
+						}
 					}
 				} else if (event == PTRACE_EVENT_EXEC) {
 					ProcessInfo &pi = processes[pid];
