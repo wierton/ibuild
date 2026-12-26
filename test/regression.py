@@ -96,6 +96,7 @@ int main(void) {
         target = self.work / "main.o"
         recipe = subprocess.check_output([IBUILD, "analyze", "-T", target, "compile.json"],
                                          cwd=self.work)
+        self.assertNotIn(b"staging", recipe)
         for path in ["main.o", "gen", "headers/value.h"]:
             (self.work / path).unlink()
         (self.work / "headers").rmdir()

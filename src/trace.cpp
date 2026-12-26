@@ -353,7 +353,7 @@ struct ProcessInfo {
 	// Temporary storage for open/openat pending path
 	std::string pending_open_path;
 	// Temporary storage for rename destination
-	std::string pending_rename_dst;
+	std::string pending_rename_src, pending_rename_dst;
 };
 
 struct SysState {
@@ -393,7 +393,9 @@ enum : long {
 	SYS_dup2 = 33,
 	SYS_execve = 59,
 	SYS_rename = 82,
+	SYS_unlink = 87,
 	SYS_openat = 257,
+	SYS_unlinkat = 263,
 	SYS_renameat = 264,
 	SYS_preadv = 295,
 	SYS_pwritev = 296,
@@ -460,28 +462,41 @@ static void handle_open_exit(ProcessInfo &pi, const user_regs_struct &regs) {
 	pi.pending_open_path.clear();
 }
 
-static void handle_rename_entry(ProcessInfo &pi, long sys_nr, const user_regs_struct &regs) {
-	const bool at = sys_nr != SYS_rename;
-	const auto name = at ? arg_reg_4(regs) : arg_reg_2(regs);
-	pi.pending_rename_dst = read_string_from_tracee(pi.pid, name);
-	if (pi.pending_rename_dst.empty() || pi.pending_rename_dst[0] == '/') return;
+static bool is_rename_or_unlink(long nr) {
+	return nr == SYS_rename || nr == SYS_renameat || nr == SYS_renameat2 ||
+	       nr == SYS_unlink || nr == SYS_unlinkat;
+}
 
-	// A renameat destination is relative to its own dirfd, not the source.
-	const int fd = at ? static_cast<int>(arg_reg_3(regs)) : AT_FDCWD;
-	const auto base = fd == AT_FDCWD ? get_cwd_of(pi.pid) : resolve_fd_path(pi.pid, fd);
-	if (!base.empty()) pi.pending_rename_dst = base + "/" + pi.pending_rename_dst;
+static std::string path_at(pid_t pid, int fd, unsigned long address) {
+	const auto name = read_string_from_tracee(pid, address);
+	if (name.empty() || name[0] == '/') return name;
+	const auto base = fd == AT_FDCWD ? get_cwd_of(pid) : resolve_fd_path(pid, fd);
+	return base.empty() ? name : base + "/" + name;
+}
+
+static void handle_rename_entry(ProcessInfo &pi, long nr, const user_regs_struct &regs) {
+	const bool at = nr != SYS_rename && nr != SYS_unlink;
+	pi.pending_rename_src = at ? path_at(pi.pid, arg_reg_1(regs), arg_reg_2(regs))
+	                           : path_at(pi.pid, AT_FDCWD, arg_reg_1(regs));
+	pi.pending_rename_dst.clear();
+	if (nr == SYS_unlink || nr == SYS_unlinkat) return;
+	pi.pending_rename_dst = at ? path_at(pi.pid, arg_reg_3(regs), arg_reg_4(regs))
+	                           : path_at(pi.pid, AT_FDCWD, arg_reg_2(regs));
 }
 
 static void handle_rename_exit(ProcessInfo &pi, const user_regs_struct &regs) {
-	if (pi.pending_rename_dst.empty()) return;
-	long ret = static_cast<long>(regs.rax);
-	if (ret == 0) {
-		// Success: consider destination as a write
-		if (!should_ignore_path(pi.pending_rename_dst) && path_looks_file(pi.pending_rename_dst)) {
-			pi.write_files.insert(pi.pending_rename_dst);
-		}
+	if (regs.rax != 0) return;
+	// A removed staging file cannot be a grouped Make target. Keep both
+	// names if the operation exchanged files or left a hard link in place.
+	struct stat st{};
+	const auto &src = pi.pending_rename_src;
+	if (pi.write_files.count(src) && lstat(src.c_str(), &st) < 0 && errno == ENOENT) {
+		pi.write_files.erase(src);
+		pi.read_files.erase(src);
 	}
-	pi.pending_rename_dst.clear();
+	const auto &dst = pi.pending_rename_dst;
+	if (!dst.empty() && !should_ignore_path(dst) && path_looks_file(dst))
+		pi.write_files.insert(dst);
 }
 
 static void handle_dup_exit(ProcessInfo &pi, long sys_nr, const user_regs_struct &regs) {
@@ -1354,7 +1369,7 @@ int trace_main(int argc, char **argv) {
 								// Compiler inputs are recorded on successful open, outputs from argv.
 							} else if (nr == SYS_open || nr == SYS_openat) {
 								handle_open_entry(pi, nr, regs);
-							} else if (nr == SYS_rename || nr == SYS_renameat || nr == SYS_renameat2) {
+							} else if (is_rename_or_unlink(nr)) {
 							handle_rename_entry(pi, nr, regs);
 						} else if (nr == SYS_close) {
 							handle_close_entry(pi, regs);
@@ -1372,7 +1387,7 @@ int trace_main(int argc, char **argv) {
 								record_compiler_input(pi, st.syscall_nr, regs);
 						} else if (st.syscall_nr == SYS_open || st.syscall_nr == SYS_openat) {
 							handle_open_exit(pi, regs);
-						} else if (st.syscall_nr == SYS_rename || st.syscall_nr == SYS_renameat || st.syscall_nr == SYS_renameat2) {
+						} else if (is_rename_or_unlink(st.syscall_nr)) {
 							handle_rename_exit(pi, regs);
 						} else if (st.syscall_nr == SYS_dup || st.syscall_nr == SYS_dup2 || st.syscall_nr == SYS_dup3) {
 							handle_dup_exit(pi, st.syscall_nr, regs);
