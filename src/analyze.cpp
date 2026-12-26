@@ -770,6 +770,9 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 			idx = it->second;
 			return true;
 		}
+		// Absolute prerequisites have a single possible producer. Most
+		// headers are source files and miss the index on every compilation.
+		if (is_absolute_path(path)) return false;
 		for (const auto &entry : target_to_rule) {
 			if (target_matches(entry.first, path)) {
 				idx = entry.second;
@@ -784,11 +787,12 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 		for (size_t i = 0; i < rules.size(); ++i) selected_rules.push_back(i);
 	} else {
 		std::vector<size_t> queue;
-		for (const std::string &requested : opt::targets) {
+		for (const auto &name : opt::targets) {
+			const auto requested = make_file_name(name);
 			bool found = false;
 			for (size_t i = 0; i < rules.size(); ++i) {
 				for (const std::string &target : rules[i].targets) {
-					if (!target_matches(target, make_file_name(requested))) continue;
+					if (!target_matches(target, requested)) continue;
 					append_index_unique(selected_rules, i);
 					append_index_unique(queue, i);
 					found = true;
