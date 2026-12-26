@@ -1270,6 +1270,8 @@ int trace_main(int argc, char **argv) {
 		return 1;
 	}
 
+	// Descendants may exit after the command whose status the caller needs.
+	int command_status = 1;
 	std::set<pid_t> live;
 	live.insert(child);
 
@@ -1282,6 +1284,8 @@ int trace_main(int argc, char **argv) {
 		}
 
 		if (WIFEXITED(status) || WIFSIGNALED(status)) {
+			if (pid == child)
+				command_status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 			live.erase(pid);
 			// C++14-compatible insertion/access
 			processes[pid].pid = pid;
@@ -1457,7 +1461,7 @@ int trace_main(int argc, char **argv) {
 
 	if (out_path.empty()) {
 		std::cout << os.str();
-		return 0;
+		return command_status;
 	}
 
 	// Write or append to file
@@ -1474,13 +1478,13 @@ int trace_main(int argc, char **argv) {
 		if (fd == -1) {
 			perror("open output");
 			std::cout << array_str;
-			return 0;
+			return 1;
 		}
 		if (!write_all(fd, array_str)) {
 			perror("write output");
 		}
 		::close(fd);
-		return 0;
+		return command_status;
 	}
 
 	// Append mode: splice new array elements into existing JSON array file
@@ -1488,7 +1492,7 @@ int trace_main(int argc, char **argv) {
 	if (fd == -1) {
 		perror("open output");
 		std::cout << array_str;
-		return 0;
+		return 1;
 	}
 	// Read existing content
 	struct stat st{};
@@ -1520,7 +1524,7 @@ int trace_main(int argc, char **argv) {
 		ssize_t w = ::write(fd, array_str.data(), array_str.size());
 		(void)w;
 		::close(fd);
-		return 0;
+		return command_status;
 	}
 
 	// Extract inner of new array
@@ -1550,7 +1554,7 @@ int trace_main(int argc, char **argv) {
 			perror("write output append");
 		}
 		::close(fd);
-		return 0;
+		return command_status;
 	}
 
 	std::string head = existing.substr(0, last_r);
@@ -1583,5 +1587,5 @@ int trace_main(int argc, char **argv) {
 		perror("write output merge");
 	}
 	::close(fd);
-	return 0;
+	return command_status;
 }
