@@ -72,6 +72,37 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(subprocess.check_output(["ar", "t", archive]), b"one file.o\n")
         self.assertIn(b"cost $5", archive.read_bytes())
 
+    def test_generated_tool_after_clean(self):
+        (self.work / "headers").mkdir()
+        (self.work / "gen.c").write_text(r"""
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(void) {
+    int status = 0;
+    if (fork() == 0) {
+        int dir = open("headers", O_DIRECTORY);
+        FILE *f = fopen("staging", "w");
+        fputs("#define VALUE 17\n", f);
+        fclose(f);
+        return renameat(AT_FDCWD, "staging", dir, "value.h") != 0;
+    }
+    return wait(&status) < 0 || status != 0;
+}
+""")
+        (self.work / "main.c").write_text('#include "headers/value.h"\nint x = VALUE;\n')
+        self.trace("sh", "-ec", "gcc gen.c -o gen; ./gen; gcc -c main.c")
+        target = self.work / "main.o"
+        recipe = subprocess.check_output([IBUILD, "analyze", "-T", target, "compile.json"],
+                                         cwd=self.work)
+        for path in ["main.o", "gen", "headers/value.h"]:
+            (self.work / path).unlink()
+        (self.work / "headers").rmdir()
+        subprocess.run(["make", "-j2", "-f", "-", target], cwd=self.work, input=recipe,
+                       check=True, stdout=subprocess.PIPE, timeout=20)
+        self.assertTrue(target.is_file())
+
     def test_cross_directory_link(self):
         (self.work / "obj").mkdir()
         (self.work / "link").mkdir()

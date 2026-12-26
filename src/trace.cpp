@@ -461,17 +461,15 @@ static void handle_open_exit(ProcessInfo &pi, const user_regs_struct &regs) {
 }
 
 static void handle_rename_entry(ProcessInfo &pi, long sys_nr, const user_regs_struct &regs) {
-	pi.pending_rename_dst.clear();
-	if (sys_nr == SYS_rename) {
-		unsigned long newname = arg_reg_2(regs);
-		pi.pending_rename_dst = read_string_from_tracee(pi.pid, newname);
-	} else if (sys_nr == SYS_renameat) {
-		unsigned long newname = arg_reg_4(regs);
-		pi.pending_rename_dst = read_string_from_tracee(pi.pid, newname);
-	} else if (sys_nr == SYS_renameat2) {
-		unsigned long newname = arg_reg_4(regs);
-		pi.pending_rename_dst = read_string_from_tracee(pi.pid, newname);
-	}
+	const bool at = sys_nr != SYS_rename;
+	const auto name = at ? arg_reg_4(regs) : arg_reg_2(regs);
+	pi.pending_rename_dst = read_string_from_tracee(pi.pid, name);
+	if (pi.pending_rename_dst.empty() || pi.pending_rename_dst[0] == '/') return;
+
+	// A renameat destination is relative to its own dirfd, not the source.
+	const int fd = at ? static_cast<int>(arg_reg_3(regs)) : AT_FDCWD;
+	const auto base = fd == AT_FDCWD ? get_cwd_of(pi.pid) : resolve_fd_path(pi.pid, fd);
+	if (!base.empty()) pi.pending_rename_dst = base + "/" + pi.pending_rename_dst;
 }
 
 static void handle_rename_exit(ProcessInfo &pi, const user_regs_struct &regs) {
@@ -1434,6 +1432,17 @@ int trace_main(int argc, char **argv) {
 				perror("PTRACE_SYSCALL signal");
 			}
 		}
+	}
+
+	// A fork without exec runs the parent's code. Attribute its I/O to
+	// the command that can actually be replayed, including nested forks.
+	for (auto &kv : processes) {
+		ProcessInfo &pi = kv.second;
+		if (!pi.command.empty() || pi.group_pid != -1) continue;
+		auto parent = processes.find(pi.parent_pid);
+		while (parent != processes.end() && parent->second.command.empty())
+			parent = processes.find(parent->second.parent_pid);
+		if (parent != processes.end()) pi.group_pid = parent->first;
 	}
 
 	// Collapse compiler-driver child processes (cc1/as/ld/etc.) into the driver

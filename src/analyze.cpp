@@ -735,7 +735,7 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 		for (const std::string &writefile : element.writefiles) {
 			if (isSystemPath(writefile)) continue;
 			if (isCMakeProbePath(writefile)) continue;
-			append_unique(writefiles, make_file_name(writefile));
+			append_unique(writefiles, make_file_name(join_path(element.cwd, writefile)));
 		}
 
 		for (const std::string &readfile : element.readfiles) {
@@ -770,6 +770,15 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 	for (size_t i = 0; i < rules.size(); ++i) {
 		for (const std::string &target : rules[i].targets) {
 			target_to_rule[target] = i;
+		}
+	}
+
+	// Generated tools have to be linked before the commands that run them.
+	for (size_t i = 0; i < rules.size(); ++i) {
+		for (const auto *command : rules[i].commands) {
+			const auto tool = target_to_rule.find(command->executable);
+			if (tool != target_to_rule.end() && tool->second != i)
+				append_unique(rules[i].deps, tool->first);
 		}
 	}
 
