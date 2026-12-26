@@ -72,6 +72,21 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(subprocess.check_output(["ar", "t", archive]), b"one file.o\n")
         self.assertIn(b"cost $5", archive.read_bytes())
 
+    def test_cross_directory_link(self):
+        (self.work / "obj").mkdir()
+        (self.work / "link").mkdir()
+        (self.work / "x.c").write_text("int main(void) { return 0; }")
+        self.trace("sh", "-ec", "gcc -c x.c -o obj/x.o; cd link; gcc ../obj/x.o -o ../app")
+        target = self.work / "app"
+        recipe = subprocess.check_output([IBUILD, "analyze", "-T", target, "compile.json"],
+                                         cwd=self.work)
+        self.assertIn(b"gcc -c x.c", recipe)
+        target.unlink()
+        (self.work / "obj/x.o").unlink()
+        subprocess.run(["make", "-f", "-", target], cwd=self.work, input=recipe,
+                       check=True, stdout=subprocess.PIPE, timeout=20)
+        subprocess.check_call([target])
+
     def test_temporary_preprocessing(self):
         (self.work / "x.c").write_text("int x;")
         with tempfile.TemporaryDirectory(dir="/tmp") as temp:

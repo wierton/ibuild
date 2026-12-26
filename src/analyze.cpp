@@ -697,6 +697,20 @@ static void show_summary(const std::vector<TraceElement> &trace) {
 	}
 }
 
+// A link run from a sibling directory may refer to an object as ../obj/x.o.
+// Resolve the parent only, so an output symlink keeps its own Make rule.
+static std::string make_file_name(const std::string &path) {
+	if (!is_absolute_path(path) || (path.find("/../") == std::string::npos &&
+	    path.find("/./") == std::string::npos && path.find("//") == std::string::npos))
+		return path;
+	const auto slash = path.rfind('/');
+	char *parent = realpath(path.substr(0, slash).c_str(), nullptr);
+	if (!parent) return path;
+	const std::string result = join_path(parent, path.substr(slash + 1));
+	free(parent);
+	return result;
+}
+
 static void emit_make(const std::vector<TraceElement> &trace) {
 	int count = 0;
 	struct Rule {
@@ -721,13 +735,13 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 		for (const std::string &writefile : element.writefiles) {
 			if (isSystemPath(writefile)) continue;
 			if (isCMakeProbePath(writefile)) continue;
-			append_unique(writefiles, writefile);
+			append_unique(writefiles, make_file_name(writefile));
 		}
 
 		for (const std::string &readfile : element.readfiles) {
 			if (isSystemPath(readfile)) continue;
 			if (isCMakeProbePath(readfile)) continue;
-			const std::string dep = opt::follow_cp ? resolve_copy_source(copy_sources, readfile) : readfile;
+			const std::string dep = make_file_name(opt::follow_cp ? resolve_copy_source(copy_sources, readfile) : readfile);
 			if (std::find(writefiles.begin(), writefiles.end(), dep) != writefiles.end())
 			  continue;
 			append_unique(readfiles, dep);
@@ -793,7 +807,7 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 			bool found = false;
 			for (size_t i = 0; i < rules.size(); ++i) {
 				for (const std::string &target : rules[i].targets) {
-					if (!target_matches(target, requested)) continue;
+					if (!target_matches(target, make_file_name(requested))) continue;
 					append_index_unique(selected_rules, i);
 					append_index_unique(queue, i);
 					found = true;
