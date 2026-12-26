@@ -343,6 +343,7 @@ struct ProcessInfo {
 	std::vector<std::string> env_removed; // "K"
 	std::vector<std::string> env_changed; // "K=V" (new)
 	std::string cwd; // captured early
+	size_t exec_order = 0;
 	unsigned long long exec_ts_ms = 0; // epoch ms when exec completed
 
 	std::unordered_map<int, std::string> fd_to_path;
@@ -1302,6 +1303,7 @@ int trace_main(int argc, char **argv) {
 	}
 
 	// Descendants may exit after the command whose status the caller needs.
+	size_t exec_count = 0;
 	int command_status = 1;
 	std::set<pid_t> live;
 	live.insert(child);
@@ -1419,6 +1421,7 @@ int trace_main(int argc, char **argv) {
 					ProcessInfo &pi = processes[pid];
 					update_exe_on_exec_event(pi);
 					pi.exec_ts_ms = now_ms();
+					pi.exec_order = ++exec_count;
 				}
 				if (ptrace(PTRACE_SYSCALL, pid, nullptr, nullptr) == -1) {
 					perror("PTRACE_SYSCALL event");
@@ -1462,9 +1465,17 @@ int trace_main(int argc, char **argv) {
 	std::ostringstream os;
 	os << "[\n";
 	bool first = true;
-	for (auto &kv : processes) {
+	// Preserve execution order even for events sharing a millisecond.
+	std::vector<const ProcessInfo *> ordered;
+	for (const auto &kv : processes) {
 		const ProcessInfo &pi = kv.second;
-		if (pi.group_pid != -1 && pi.group_pid != pi.pid) continue;
+		if (pi.group_pid == -1 || pi.group_pid == pi.pid) ordered.push_back(&pi);
+	}
+	std::sort(ordered.begin(), ordered.end(), [](const ProcessInfo *a, const ProcessInfo *b) {
+		return a->exec_order < b->exec_order;
+	});
+	for (const auto *entry : ordered) {
+		const ProcessInfo &pi = *entry;
 		if (!first) os << ",\n";
 		first = false;
 		os << "  {";

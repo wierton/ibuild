@@ -221,21 +221,28 @@ static bool isCMakeProbeInvocation(const TraceElement &element) {
 	return false;
 }
 
-static std::string escape_if_needed_makefile(const std::string &s) {
+// Make parses target and prerequisite names itself, before invoking a shell.
+static std::string make_path(const std::string &s) {
 	std::string escaped;
-	escaped.reserve(s.size());
 	for (char c : s) {
-		if (c == '$') {
-			escaped += "$$";
-		} else if (c == '"') {
-			escaped += "\\\"";
-		} else {
-			escaped += c;
-		}
+		if (c == ' ' || c == '\t' || c == '#' || c == ':') escaped += '\\';
+		if (c == '$') escaped += '$';
+		escaped += c;
 	}
-	if (escaped.find_first_of(" \t\n\r\v\f") == std::string::npos)
-		return escaped;
-	return "\"" + escaped + "\"";
+	return escaped;
+}
+
+static std::string recipe_arg(const std::string &s) {
+	if (!s.empty() && s.find_first_not_of(
+	    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./,+-:=@") == std::string::npos)
+		return s;
+	std::string quoted = "'";
+	for (char c : s) {
+		if (c == '$') quoted += "$$";
+		else if (c == '\'') quoted += "'\\''";
+		else quoted += c;
+	}
+	return quoted + "'";
 }
 
 static std::string resolve_copy_source_once(const CopySourceMap &copy_sources, const std::string &path) {
@@ -813,13 +820,17 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 	}
 
 	for (size_t rule_idx : selected_rules) {
-		const Rule &rule = rules[rule_idx];
+		Rule &rule = rules[rule_idx];
+		std::stable_sort(rule.commands.begin(), rule.commands.end(),
+			[](const TraceElement *a, const TraceElement *b) {
+				return a->exec_ts_ms < b->exec_ts_ms;
+			});
 		if (rule.targets.size() == 1)
-		    std::cout << rule.targets[0] << ":";
+		    std::cout << make_path(rule.targets[0]) << ":";
 		else if (rule.targets.size() > 1) {
-		    std::cout << rule.targets[0] << " \\\n";
+		    std::cout << make_path(rule.targets[0]) << " \\\n";
 			for (auto i = 1u; i < rule.targets.size(); i ++) {
-				std::cout << rule.targets[i];
+				std::cout << make_path(rule.targets[i]);
 				if (i + 1 == rule.targets.size())
 					std::cout << " &:";
 				else
@@ -828,7 +839,7 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 		}
 	    
 	    for (const std::string &readfile : rule.deps) {
-	        std::cout << " " << readfile;
+	        std::cout << " " << make_path(readfile);
 	    }
 	    std::cout << "\n";
 
@@ -845,21 +856,21 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 			if (!dir.empty()) outDirs.insert(dir);
 		}
 		for (const std::string &d : outDirs) {
-			std::cout << "\t@" << "mkdir -p " << escape_if_needed_makefile(d) << "\n";
+			std::cout << "\t@" << "mkdir -p " << recipe_arg(d) << "\n";
 		}
 		for (const TraceElement *element : rule.commands) {
 			// Command
 			std::cout << "\t";
 			std::cout << "echo Compiling step " << (count ++) << " && ";
-			std::cout << "cd " << element->cwd << " && ";
+			std::cout << "cd " << recipe_arg(element->cwd) << " && ";
 			if (element->command.size() > 0) {
 				for (const std::string &arg : element->command) {
-					std::cout << " " << escape_if_needed_makefile(arg);
+					std::cout << " " << recipe_arg(arg);
 				}
 			} else {
 				std::cout << "touch ";
 				for (const std::string &w : rule.targets) {
-					std::cout << " " << escape_if_needed_makefile(w);
+					std::cout << " " << recipe_arg(w);
 				}
 			}
 			std::cout << "\n";

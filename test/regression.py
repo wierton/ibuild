@@ -52,6 +52,26 @@ class BuildTest(unittest.TestCase):
                              "x.c", "-o", "libx.so")
         self.assertTrue(any(str(self.work / "exports.map") in e["READ_FILES"] for e in entries))
 
+    def test_rebuild_archive(self):
+        (self.work / "source file.c").write_text("const char *s = MSG;\n")
+        archive = self.work / "library.a"
+        entries = self.trace("sh", "-ec",
+                             """gcc '-DMSG="cost $5"' -c 'source file.c' -o 'one file.o'
+                             ar qc library.a 'one file.o'
+                             ranlib library.a""")
+        # Older traces were serialized in arbitrary order.
+        for index, entry in enumerate(entries):
+            entry["EXEC_TS"] = index
+        (self.work / "compile.json").write_text(json.dumps(entries[::-1]))
+        archive.unlink()
+        (self.work / "one file.o").unlink()
+        recipe = subprocess.check_output([IBUILD, "analyze", "-T", archive, "compile.json"],
+                                         cwd=self.work)
+        subprocess.run(["make", "-f", "-", archive], cwd=self.work, input=recipe,
+                       check=True, stdout=subprocess.PIPE, timeout=20)
+        self.assertEqual(subprocess.check_output(["ar", "t", archive]), b"one file.o\n")
+        self.assertIn(b"cost $5", archive.read_bytes())
+
     def test_exit_status(self):
         self.trace("sh", "-c", "exit 37", status=37)
         self.trace("sh", "-c", "kill -TERM $$", status=143, append=True)
