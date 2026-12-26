@@ -262,6 +262,33 @@ int main(void) {
                        check=True, stdout=subprocess.PIPE, timeout=20)
         self.assertTrue(target.is_file())
 
+    def test_copy_link_and_move(self):
+        (self.work / "data").write_text("payload")
+        (self.work / "links").mkdir()
+        outputs = ["out", "links/sym", "hard", "combined"]
+        command = ("cp data copy; install -m644 copy staging; mv staging out; "
+                   "ln -s ../out links/sym; ln out hard; cat data copy > combined")
+        self.trace("sh", "-ec", command)
+        args = [v for f in outputs for v in ["-T", self.work / f]]
+        recipe = subprocess.check_output([IBUILD, "analyze", *args, "compile.json"],
+                                         cwd=self.work)
+        for f in outputs + ["copy"]:
+            (self.work / f).unlink()
+        (self.work / "links").rmdir()
+        subprocess.run(["make", "-j2", "-f", "-", *[self.work / f for f in outputs]],
+                       cwd=self.work, input=recipe, check=True, stdout=subprocess.PIPE)
+        self.assertEqual((self.work / "links/sym").read_text(), "payload")
+        self.assertTrue((self.work / "hard").samefile(self.work / "out"))
+        self.assertEqual((self.work / "combined").read_text(), "payloadpayload")
+
+    @unittest.skipUnless(shutil.which("cmake"), "needs cmake")
+    def test_cmake_file_commands(self):
+        (self.work / "data").write_text("payload")
+        self.rebuild_generated(
+            "cmake -E copy data dest; cmake -E create_symlink dest link",
+            ["dest", "link"], ["process", "process"])
+        self.assertEqual((self.work / "link").read_text(), "payload")
+
     def test_cross_directory_link(self):
         (self.work / "obj").mkdir()
         (self.work / "link").mkdir()

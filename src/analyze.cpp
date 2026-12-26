@@ -168,9 +168,15 @@ static bool isCMakeExecutable(const std::string &exe) {
 	return (base == "cmake" || base == "cmake3");
 }
 
-// True only for: cmake -P <.../?>cmake_install.cmake
-static bool isCMakeInstallInvocation(const TraceElement &element) {
+// Keep explicit file operations and install scripts, excluding build orchestration.
+static bool isCMakeFileOperation(const TraceElement &element) {
 	if (!isCMakeExecutable(element.executable)) return false;
+	if (element.command.size() >= 3 && element.command[1] == "-E") {
+		static const std::set<std::string> ops = {
+			"copy", "copy_if_different", "copy_directory", "create_symlink", "create_hardlink"
+		};
+		return ops.count(element.command[2]) != 0;
+	}
 	for (size_t i = 0; i < element.command.size(); ++i) {
 		if (element.command[i] == "-P" && i + 1 < element.command.size()) {
 			if (basename_of(element.command[i + 1]) == "cmake_install.cmake") {
@@ -619,10 +625,10 @@ static void show_tops(const std::vector<TraceElement> &trace) {
 	std::set<std::string> readfiles, writefiles;
 	for (const TraceElement &element : trace) {
 		const bool isCMake = isCMakeExecutable(element.executable);
-		const bool isCMakeInstall = isCMakeInstallInvocation(element);
+		const bool isFileOperation = isCMakeFileOperation(element);
 		for (const std::string &writefile : element.writefiles) {
 			if (isCMakeProbePath(writefile)) continue;
-			if (isCMake && !isCMakeInstall) continue; // ignore writes from cmake except install script
+			if (isCMake && !isFileOperation) continue;
 			writefiles.insert(writefile);
 		}
 		for (const std::string &readfile : element.readfiles) {
@@ -652,11 +658,11 @@ static void show_summary(const std::vector<TraceElement> &trace) {
 		std::cout << "\n";
 		std::cout << ">>>";
 		const bool isCMake = isCMakeExecutable(element.executable);
-		const bool isCMakeInstall = isCMakeInstallInvocation(element);
+		const bool isFileOperation = isCMakeFileOperation(element);
 		for (const std::string &writefile : element.writefiles) {
 			if (isSystemPath(writefile)) continue;
 			if (isCMakeProbePath(writefile)) continue;
-			if (isCMake && !isCMakeInstall) continue; // ignore writes from cmake except install script
+			if (isCMake && !isFileOperation) continue;
 			std::cout << " " << writefile;
 		}
 		std::cout << "\n\n";
@@ -695,8 +701,8 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 	for (const TraceElement &element : trace) {
 		std::vector<std::string> readfiles, writefiles;
 		const bool isCMake = isCMakeExecutable(element.executable);
-		const bool isCMakeInstall = isCMakeInstallInvocation(element);
-		if (isCMake && !isCMakeInstall) continue; // ignore writes from cmake except install script
+		const bool isFileOperation = isCMakeFileOperation(element);
+		if (isCMake && !isFileOperation) continue;
 		if (isCMakeProbeInvocation(element)) continue;
 		for (const std::string &writefile : element.writefiles) {
 			if (isSystemPath(writefile)) continue;
@@ -707,7 +713,7 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 		for (const std::string &readfile : element.readfiles) {
 			if (isSystemPath(readfile)) continue;
 			if (isCMakeProbePath(readfile)) continue;
-			const std::string dep = make_file_name(opt::follow_cp ? resolve_copy_source(copy_sources, readfile) : readfile);
+			const std::string dep = make_file_name(readfile);
 			if (std::find(writefiles.begin(), writefiles.end(), dep) != writefiles.end())
 			  continue;
 			append_unique(readfiles, dep);
@@ -827,10 +833,17 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 			}
 		}
 	    
-	    for (const std::string &readfile : rule.deps) {
-	        std::cout << " " << make_path(readfile);
-	    }
-	    std::cout << "\n";
+		// Keep the original source as a normal prerequisite. Recreate the
+		// intermediate path before running the unmodified compiler command.
+		std::vector<std::string> copies;
+		for (const auto &dep : rule.deps) {
+			const auto src = opt::follow_cp ? resolve_copy_source(copy_sources, dep) : dep;
+			std::cout << " " << make_path(src);
+			if (src != dep && target_to_rule.count(dep)) copies.push_back(dep);
+		}
+		if (!copies.empty()) std::cout << " |";
+		for (const auto &dep : copies) std::cout << " " << make_path(dep);
+		std::cout << "\n";
 
 		// Prepare output directories (deduplicated)
 		auto dirname_of = [](const std::string &p) -> std::string {
@@ -853,9 +866,26 @@ static void emit_make(const std::vector<TraceElement> &trace) {
 			std::cout << "echo Compiling step " << (count ++) << " && ";
 			std::cout << "cd " << recipe_arg(element->cwd) << " && ";
 			if (element->command.size() > 0) {
-				for (const std::string &arg : element->command) {
-					std::cout << " " << recipe_arg(arg);
+				const auto &args = element->command;
+				std::cout << " " << recipe_arg(args.front());
+				// mkdir above may have created a previously absent destination.
+				// Match a direct directory copy by its observed file layout.
+				if (is_cp_command(*element) && args.size() >= 3) {
+					const auto src = absolute_arg_path(element->cwd, args[args.size()-2]);
+					const auto dst = absolute_arg_path(element->cwd, args.back());
+					if (path_is_dir(src) && !path_has_trailing_slash(args.back())) {
+						for (const auto &file : element->readfiles) {
+							if (file.compare(0, src.size()+1, src + "/") != 0) continue;
+							const auto out = dst + file.substr(src.size());
+							if (std::find(element->writefiles.begin(), element->writefiles.end(), out)
+							    == element->writefiles.end()) continue;
+							std::cout << " -T";
+							break;
+						}
+					}
 				}
+				for (size_t i = 1; i < args.size(); ++i)
+					std::cout << " " << recipe_arg(args[i]);
 			} else {
 				std::cout << "touch ";
 				for (const std::string &w : rule.targets) {

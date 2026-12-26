@@ -10,6 +10,8 @@
 #include <signal.h>
 #include <limits.h>
 #include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 
 #if !defined(__linux__) || !defined(__x86_64__)
 #error "ibuild trace currently requires Linux x86_64 ptrace/syscall ABI"
@@ -191,7 +193,7 @@ static std::string generator_kind(const std::string &name) {
 	if (base == "bison" || base == "yacc" || base == "byacc") return "bison";
 	if (base == "windres" || ends_with(base, "-windres")) return "windres";
 	static const std::set<std::string> tools = {
-		"m4", "re2c", "gperf", "protoc", "swig", "moc", "uic", "rcc",
+		"cat", "m4", "re2c", "gperf", "protoc", "swig", "moc", "uic", "rcc",
 		"glib-compile-resources", "glib-genmarshal", "msgfmt", "rpcgen"
 	};
 	return tools.count(base) ? base : std::string();
@@ -412,22 +414,30 @@ enum : long {
 	SYS_stat = 4,
 	SYS_fstat = 5,
 	SYS_lstat = 6,
+	SYS_ioctl = 16,
 	SYS_pread64 = 17,
 	SYS_pwrite64 = 18,
 	SYS_readv = 19,
 	SYS_writev = 20,
 	SYS_dup = 32,
 	SYS_dup2 = 33,
+	SYS_sendfile = 40,
 	SYS_execve = 59,
 	SYS_rename = 82,
+	SYS_link = 86,
 	SYS_unlink = 87,
+	SYS_symlink = 88,
 	SYS_openat = 257,
 	SYS_unlinkat = 263,
 	SYS_renameat = 264,
+	SYS_linkat = 265,
+	SYS_symlinkat = 266,
+	SYS_splice = 275,
 	SYS_preadv = 295,
 	SYS_pwritev = 296,
 	SYS_dup3 = 292,
 	SYS_renameat2 = 316,
+	SYS_copy_file_range = 326,
 };
 
 static bool is_read_sys(long nr) {
@@ -502,6 +512,45 @@ static std::string path_at(pid_t pid, int fd, unsigned long address) {
 	return base.empty() ? name : base + "/" + name;
 }
 
+static void handle_copy_exit(ProcessInfo &pi, long nr, const user_regs_struct &regs) {
+	if (static_cast<long>(regs.rax) < 0) return;
+	int in, out;
+	if (nr == SYS_copy_file_range || nr == SYS_splice) {
+		in = arg_reg_1(regs);
+		out = arg_reg_3(regs);
+	} else if (nr == SYS_sendfile) {
+		in = arg_reg_2(regs);
+		out = arg_reg_1(regs);
+	} else if (nr == SYS_ioctl && arg_reg_2(regs) == FICLONE) {
+		in = arg_reg_3(regs);
+		out = arg_reg_1(regs);
+	} else {
+		return;
+	}
+	record_fd_rw(pi, in, false);
+	record_fd_rw(pi, out, true);
+}
+
+static void handle_link_exit(ProcessInfo &pi, long nr, const user_regs_struct &regs) {
+	if (regs.rax != 0) return;
+	std::string src, dst;
+	if (nr == SYS_symlink || nr == SYS_symlinkat) {
+		dst = nr == SYS_symlink ? path_at(pi.pid, AT_FDCWD, arg_reg_2(regs))
+		                        : path_at(pi.pid, arg_reg_2(regs), arg_reg_3(regs));
+		src = read_string_from_tracee(pi.pid, arg_reg_1(regs));
+		// Relative symlink contents are interpreted from the link's directory.
+		if (!src.empty() && src[0] != '/') src = dst.substr(0, dst.rfind('/') + 1) + src;
+	} else if (nr == SYS_linkat) {
+		src = path_at(pi.pid, arg_reg_1(regs), arg_reg_2(regs));
+		dst = path_at(pi.pid, arg_reg_3(regs), arg_reg_4(regs));
+	} else {
+		src = path_at(pi.pid, AT_FDCWD, arg_reg_1(regs));
+		dst = path_at(pi.pid, AT_FDCWD, arg_reg_2(regs));
+	}
+	if (!src.empty() && !should_ignore_path(src)) pi.read_files.insert(src);
+	if (!dst.empty() && !should_ignore_path(dst)) pi.write_files.insert(dst);
+}
+
 static void handle_rename_entry(ProcessInfo &pi, long nr, const user_regs_struct &regs) {
 	const bool at = nr != SYS_rename && nr != SYS_unlink;
 	pi.pending_rename_src = at ? path_at(pi.pid, arg_reg_1(regs), arg_reg_2(regs))
@@ -518,6 +567,8 @@ static void handle_rename_exit(ProcessInfo &pi, const user_regs_struct &regs) {
 	// names if the operation exchanged files or left a hard link in place.
 	struct stat st{};
 	const auto &src = pi.pending_rename_src;
+	if (!pi.pending_rename_dst.empty() && !pi.write_files.count(src) &&
+	    !src.empty() && basename_of(pi.exe) == "mv") pi.read_files.insert(src);
 	if (pi.write_files.count(src) && lstat(src.c_str(), &st) < 0 && errno == ENOENT) {
 		pi.write_files.erase(src);
 		pi.read_files.erase(src);
@@ -1427,6 +1478,12 @@ static int run_trace(char **command, const std::string &out_path, bool append_mo
 							handle_open_exit(pi, regs);
 						} else if (is_rename_or_unlink(st.syscall_nr)) {
 							handle_rename_exit(pi, regs);
+						} else if (st.syscall_nr == SYS_link || st.syscall_nr == SYS_linkat ||
+						           st.syscall_nr == SYS_symlink || st.syscall_nr == SYS_symlinkat) {
+							handle_link_exit(pi, st.syscall_nr, regs);
+						} else if (st.syscall_nr == SYS_copy_file_range || st.syscall_nr == SYS_sendfile ||
+						           st.syscall_nr == SYS_splice || st.syscall_nr == SYS_ioctl) {
+							handle_copy_exit(pi, st.syscall_nr, regs);
 						} else if (st.syscall_nr == SYS_dup || st.syscall_nr == SYS_dup2 || st.syscall_nr == SYS_dup3) {
 							handle_dup_exit(pi, st.syscall_nr, regs);
 						}
